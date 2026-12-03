@@ -126,7 +126,7 @@ def run_evaluation(
             api_key=judge_api_key,
             base_url=judge_base_url,
             temperature=0.0,
-            max_tokens=1024,
+            max_tokens=4096,
             timeout=cfg.nim_timeout,
         )
     )
