@@ -1,0 +1,23 @@
+[project]
+name = "retrieval-and-reranking"
+version = "0.1.0"
+description = "Production Cross-Encoder reranking, conditional neighbor expansion, two-phase per-subquery assembly, and Yukta RAG generation"
+requires-python = ">=3.11"
+dependencies = [
+  "arize-phoenix-otel>=0.16.1",
+  "fastapi>=0.115",
+  "pydantic>=2.10",
+  "pydantic-settings>=2.7",
+  "pymilvus>=2.5",
+  "pyyaml>=6.0",
+  "python-dotenv>=1.0",
+  "requests>=2.32",
+  "tiktoken>=0.8",
+  "uvicorn>=0.32",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "live: tests that call live external NIM, Milvus, or Phoenix services",
+]

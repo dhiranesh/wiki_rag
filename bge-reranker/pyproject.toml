@@ -1,0 +1,20 @@
+[project]
+name = "bge-reranker"
+version = "0.1.0"
+description = "Local CUDA-accelerated BAAI/bge-reranker-v2-m3 FastAPI microservice"
+requires-python = ">=3.11"
+dependencies = [
+  "accelerate>=1.0",
+  "fastapi>=0.115",
+  "pydantic>=2.10",
+  "pydantic-settings>=2.7",
+  "torch>=2.5",
+  "transformers>=4.45",
+  "uvicorn>=0.32",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "live: tests that load the real BAAI/bge-reranker-v2-m3 model on GPU/CPU",
+]

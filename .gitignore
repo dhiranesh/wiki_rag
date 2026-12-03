@@ -1,0 +1,38 @@
+# Environments & Secrets
+.env
+**/.env
+*.key
+*.pem
+
+# Large Model Weights & Vector DBs
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.sqlite3
+
+# Python & Caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+**/.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Scratch & Planning Notes (may contain local test keys)
+plan.md
+**/plan.md
+
+# Separate Private Sub-Repositories
+yukta/
+
+# Generated Evaluation & Temp Outputs
+backend/ragas_eval_results.json
+*.log

@@ -1,0 +1,318 @@
+"""Connectors for Query_preprocessing, bge-m3-embedding, ChromaDB, and Cross-Encoder rerankers."""
+
+from __future__ import annotations
+
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Protocol
+
+import requests
+
+from .config import BackendConfig, WORKSPACE_ROOT
+from .models import ChromaCandidate, SubqueryItem
+
+YUKTA_ROOT = WORKSPACE_ROOT / "yukta"
+for _p in (WORKSPACE_ROOT, YUKTA_ROOT):
+    if _p.exists() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+
+class QueryPreprocessorProtocol(Protocol):
+    state_manager: Any
+
+    def preprocess(self, query: str, session_id: str = "default") -> Any: ...
+
+
+class EmbedderProtocol(Protocol):
+    def embed_queries(self, queries: list[str]) -> list[list[float]]: ...
+
+
+class ChromaRetrieverProtocol(Protocol):
+    def search_parallel(
+        self,
+        subqueries: list[SubqueryItem],
+        embeddings: list[list[float]],
+        top_k: int,
+    ) -> dict[str, list[ChromaCandidate]]: ...
+
+
+class RerankerProtocol(Protocol):
+    def score(self, query: str, passages: list[str]) -> list[float]: ...
+
+
+def build_default_preprocessor() -> QueryPreprocessorProtocol:
+    """Instantiate QueryPreprocessor from Query_preprocessing without modifying it."""
+    from Query_preprocessing.src.config import QueryPreprocessorSettings
+    from Query_preprocessing.src.pipeline import QueryPreprocessor
+
+    # Force stream=False to avoid Yukta RemoteEndpointClient SSE bytes/str decoding issue.
+    return QueryPreprocessor(settings=QueryPreprocessorSettings(nim_stream=False))
+
+
+class BgeM3EmbedderAdapter:
+    """Connects to bge-m3-embedding in-process (GPU batched) or via parallel HTTP /embed."""
+
+    def __init__(self, config: BackendConfig, engine: Any | None = None) -> None:
+        self.config = config
+        self._engine = engine
+        self._lock = threading.Lock()
+        self._session = requests.Session()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._engine is not None and getattr(self._engine, "is_loaded", True)
+
+    def _get_inprocess_engine(self) -> Any:
+        if self._engine is None:
+            with self._lock:
+                if self._engine is None:
+                    import importlib.util
+
+                    bge_src = WORKSPACE_ROOT / "bge-m3-embedding" / "src"
+                    pkg_name = "_bge_m3_src"
+                    if pkg_name not in sys.modules:
+                        init_spec = importlib.util.spec_from_file_location(
+                            pkg_name,
+                            bge_src / "__init__.py",
+                            submodule_search_locations=[str(bge_src)],
+                        )
+                        if init_spec is None or init_spec.loader is None:
+                            raise ImportError(f"Could not load package from {bge_src}")
+                        pkg_mod = importlib.util.module_from_spec(init_spec)
+                        sys.modules[pkg_name] = pkg_mod
+                        init_spec.loader.exec_module(pkg_mod)
+
+                    model_mod_name = f"{pkg_name}.model"
+                    if model_mod_name not in sys.modules:
+                        model_spec = importlib.util.spec_from_file_location(
+                            model_mod_name, bge_src / "model.py"
+                        )
+                        if model_spec is None or model_spec.loader is None:
+                            raise ImportError(f"Could not load {bge_src / 'model.py'}")
+                        model_mod = importlib.util.module_from_spec(model_spec)
+                        sys.modules[model_mod_name] = model_mod
+                        model_spec.loader.exec_module(model_mod)
+                    else:
+                        model_mod = sys.modules[model_mod_name]
+
+                    eng = model_mod.BgeM3GgufEngine()
+                    eng.load()
+                    self._engine = eng
+        return self._engine
+
+    def preload(self) -> None:
+        if self.config.embed_mode == "inprocess":
+            self._get_inprocess_engine()
+
+    def _embed_single_http(self, text: str) -> list[float]:
+        headers = {"Content-Type": "application/json"}
+        if self.config.embed_http_api_key.strip():
+            headers["X-API-Key"] = self.config.embed_http_api_key.strip()
+        resp = self._session.post(
+            self.config.embed_http_url,
+            headers=headers,
+            json={"texts": [text], "normalize": True},
+            timeout=self.config.embed_timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()["embeddings"][0]
+
+    def embed_queries(self, queries: list[str]) -> list[list[float]]:
+        if not queries:
+            return []
+
+        if self.config.embed_mode == "http":
+            if len(queries) == 1:
+                return [self._embed_single_http(queries[0])]
+            workers = min(self.config.max_workers, len(queries))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                return list(pool.map(self._embed_single_http, queries))
+
+        engine = self._get_inprocess_engine()
+        with self._lock:
+            return engine.encode(queries, normalize=True)
+
+
+class ChromaRetriever:
+    """Queries G:\\embedding\\chroma_db\\chroma_db (fineweb_collection) in parallel."""
+
+    def __init__(self, config: BackendConfig, collection: Any | None = None) -> None:
+        self.config = config
+        self._collection = collection
+        self._client: Any = None
+        self._lock = threading.Lock()
+        self._session = requests.Session()
+
+    def get_collection(self) -> Any:
+        if self._collection is None:
+            with self._lock:
+                if self._collection is None:
+                    import chromadb
+
+                    db_path = Path(self.config.chroma_db_path)
+                    if not db_path.exists():
+                        raise FileNotFoundError(f"ChromaDB directory not found: {db_path}")
+                    self._client = chromadb.PersistentClient(path=str(db_path))
+                    self._collection = self._client.get_collection(self.config.chroma_collection)
+        return self._collection
+
+    def count(self) -> int | None:
+        if self.config.chroma_mode == "http":
+            return None
+        return int(self.get_collection().count())
+
+    def _search_one_inprocess(
+        self, query_id: str, embedding: list[float], top_k: int
+    ) -> tuple[str, list[ChromaCandidate]]:
+        col = self.get_collection()
+        raw = col.query(
+            query_embeddings=[embedding],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"],
+        )
+        ids = (raw.get("ids") or [[]])[0]
+        docs = (raw.get("documents") or [[]])[0]
+        metas = (raw.get("metadatas") or [[]])[0]
+        dists = (raw.get("distances") or [[]])[0]
+
+        hits = [
+            ChromaCandidate.from_chroma(
+                record_id=ids[i],
+                document=docs[i] if i < len(docs) else "",
+                distance=dists[i] if i < len(dists) else 1.0,
+                metadata=metas[i] if i < len(metas) else {},
+            )
+            for i in range(len(ids))
+        ]
+        return query_id, hits
+
+    def _search_one_http(
+        self, query_id: str, embedding: list[float], top_k: int
+    ) -> tuple[str, list[ChromaCandidate]]:
+        resp = self._session.post(
+            self.config.chroma_http_url,
+            json={"embedding": embedding, "top_k": top_k, "include_embeddings": False},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        hits = [
+            ChromaCandidate.from_chroma(
+                record_id=item["id"],
+                document=item.get("document"),
+                distance=item.get("distance", 1.0),
+                metadata=item.get("metadata"),
+            )
+            for item in results
+        ]
+        return query_id, hits
+
+    def search_parallel(
+        self,
+        subqueries: list[SubqueryItem],
+        embeddings: list[list[float]],
+        top_k: int,
+    ) -> dict[str, list[ChromaCandidate]]:
+        if len(subqueries) != len(embeddings):
+            raise ValueError("subqueries and embeddings must have identical length.")
+        if not subqueries:
+            return {}
+
+        fn = (
+            self._search_one_http
+            if self.config.chroma_mode == "http"
+            else self._search_one_inprocess
+        )
+        if len(subqueries) == 1:
+            qid, hits = fn(subqueries[0].id, embeddings[0], top_k)
+            return {qid: hits}
+
+        workers = min(self.config.max_workers, len(subqueries))
+        results: dict[str, list[ChromaCandidate]] = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(fn, subq.id, emb, top_k)
+                for subq, emb in zip(subqueries, embeddings)
+            ]
+            for fut in futures:
+                qid, hits = fut.result()
+                results[qid] = hits
+        return results
+
+
+class HttpNimReranker:
+    """Client for NVIDIA NIM nemotron-3.5-rerank-8b or compatible /rerank endpoints."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        model_name: str,
+        api_key: str = "",
+        timeout: int = 30,
+    ) -> None:
+        self.endpoint_url = endpoint_url
+        self.model_name = model_name
+        self.api_key = api_key.strip()
+        self.timeout = timeout
+        self._session = requests.Session()
+
+    def score(self, query: str, passages: list[str]) -> list[float]:
+        if not passages:
+            return []
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        payload = {
+            "model": self.model_name,
+            "query": {"text": query},
+            "passages": [{"text": p} for p in passages],
+        }
+        resp = self._session.post(
+            self.endpoint_url,
+            headers=headers,
+            json=payload,
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+
+        scores = [float("-inf")] * len(passages)
+        for item in body.get("rankings") or []:
+            idx = int(item["index"])
+            val = item.get("logit", item.get("score", 0.0))
+            if 0 <= idx < len(scores):
+                scores[idx] = float(val)
+        return scores
+
+
+def build_reranker_chain(config: BackendConfig) -> list[RerankerProtocol]:
+    """Resolve ordered rerankers according to config.rerank_backend."""
+    chain: list[RerankerProtocol] = []
+    mode = config.rerank_backend
+    nim_key = config.effective_nim_key
+
+    if mode in ("nim", "auto") and nim_key:
+        chain.append(
+            HttpNimReranker(
+                endpoint_url=config.nim_rerank_url,
+                model_name=config.nim_rerank_model,
+                api_key=nim_key,
+                timeout=config.rerank_timeout,
+            )
+        )
+    if mode in ("bge_endpoint", "auto") and config.bge_rerank_url.strip():
+        chain.append(
+            HttpNimReranker(
+                endpoint_url=config.bge_rerank_url.strip(),
+                model_name=config.bge_rerank_model,
+                api_key=config.bge_rerank_api_key,
+                timeout=config.rerank_timeout,
+            )
+        )
+    return chain

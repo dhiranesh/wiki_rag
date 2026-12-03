@@ -1,0 +1,20 @@
+[project]
+name = "bge-m3-embedding"
+version = "0.1.0"
+description = "Exposed FastAPI 1024-d embedding service powered by local bge-m3-FP16.gguf on CUDA"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "gguf>=0.10",
+  "pydantic>=2.10",
+  "pydantic-settings>=2.7",
+  "torch>=2.5",
+  "transformers>=4.45",
+  "uvicorn>=0.32",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "live: tests that load the local bge-m3-FP16.gguf model on GPU/CPU",
+]

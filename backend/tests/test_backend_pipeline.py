@@ -1,0 +1,158 @@
+"""Unit and FastAPI endpoint tests for the unified RAG backend."""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+BACKEND_ROOT = Path(__file__).resolve().parent.parent
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from src.app import create_app
+from src.config import BackendConfig
+from src.connectors import ChromaRetriever
+from src.models import RagQueryRequest, SubqueryItem
+from src.pipeline import BackendRagPipeline
+
+
+class _StubStateManager:
+    def __init__(self) -> None:
+        self.reset_calls: list[str] = []
+
+    def reset_session(self, session_id: str) -> None:
+        self.reset_calls.append(session_id)
+
+
+class _StubPreprocessor:
+    def __init__(self) -> None:
+        self.state_manager = _StubStateManager()
+
+    def preprocess(self, query: str, session_id: str = "default"):
+        return SimpleNamespace(
+            original_query=query,
+            structured_query=f"structured: {query}",
+            decomposed_queries=[
+                SimpleNamespace(id="q1", query="subquery one"),
+                SimpleNamespace(id="q2", query="subquery two"),
+            ],
+        )
+
+
+class _StubEmbedder:
+    is_loaded = True
+
+    def __init__(self) -> None:
+        self.received: list[str] = []
+
+    def embed_queries(self, queries: list[str]) -> list[list[float]]:
+        self.received = list(queries)
+        return [[0.1] * 1024 for _ in queries]
+
+
+class _FakeChromaCollection:
+    def __init__(self) -> None:
+        self.calls: list[list[float]] = []
+        self._lock = threading.Lock()
+
+    def count(self) -> int:
+        return 550113
+
+    def query(self, query_embeddings, n_results, include):
+        with self._lock:
+            self.calls.append(query_embeddings[0])
+        return {
+            "ids": [["docA_0", "docA_1", "docB_0"][:n_results]],
+            "documents": [["chunk A0", "chunk A1", "chunk B0"][:n_results]],
+            "distances": [[0.1, 0.2, 0.3][:n_results]],
+            "metadatas": [
+                [
+                    {"doc_id": "docA", "source_file": "f1.parquet", "chunk_index": 0, "start_char": 0, "end_char": 8},
+                    {"doc_id": "docA", "source_file": "f1.parquet", "chunk_index": 1, "start_char": 8, "end_char": 16},
+                    {"doc_id": "docB", "source_file": "f2.parquet", "chunk_index": 0, "start_char": 0, "end_char": 8},
+                ][:n_results]
+            ],
+        }
+
+
+class _StubReranker:
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.queries_seen: list[str] = []
+        self._lock = threading.Lock()
+
+    def score(self, query: str, passages: list[str]) -> list[float]:
+        with self._lock:
+            self.queries_seen.append(query)
+        if self.fail:
+            raise RuntimeError("Reranker unavailable")
+        if query == "subquery one":
+            return [0.9, 0.4, 0.2][: len(passages)]
+        return [0.8, 0.7, 0.95][: len(passages)]
+
+
+def _build_test_pipeline(api_key: str = "") -> tuple[BackendRagPipeline, BackendConfig]:
+    cfg = BackendConfig(
+        chroma_mode="inprocess",
+        rerank_top_n=2,
+        merged_top_k=5,
+        endpoint_api_key=api_key,
+    )
+    fake_col = _FakeChromaCollection()
+    pipeline = BackendRagPipeline(
+        config=cfg,
+        preprocessor=_StubPreprocessor(),
+        embedder=_StubEmbedder(),
+        retriever=ChromaRetriever(cfg, collection=fake_col),
+        rerankers=[_StubReranker(fail=True), _StubReranker(fail=False)],
+    )
+    return pipeline, cfg
+
+
+def test_backend_pipeline_parallel_execution() -> None:
+    pipeline, _ = _build_test_pipeline()
+    resp = pipeline.run(RagQueryRequest(query="Explain neural networks"))
+
+    assert resp.original_query == "Explain neural networks"
+    assert len(resp.decomposed_queries) == 2
+    assert len(resp.subquery_results) == 2
+    assert len(resp.merged_chunks) == 3
+    # docA_0 matched both q1 and q2 -> hit_count=2
+    by_id = {c.id: c for c in resp.merged_chunks}
+    assert by_id["docA_0"].hit_count == 2
+    assert by_id["docA_0"].matched_query_ids == ["q1", "q2"]
+
+
+def test_backend_fastapi_endpoints_and_auth() -> None:
+    pipeline, cfg = _build_test_pipeline(api_key="secret-123")
+    app = create_app(pipeline=pipeline, config=cfg)
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["chroma_records"] == 550113
+
+    unauth = client.post("/query", json={"query": "hello"})
+    assert unauth.status_code == 401
+
+    res = client.post(
+        "/query",
+        headers={"X-API-Key": "secret-123"},
+        json={"query": "Explain neural networks", "session_id": "s1"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["merged_chunks"]) == 3
+    assert "total_ms" in body["timings_ms"]
+
+    reset = client.post(
+        "/reset-session",
+        headers={"X-API-Key": "secret-123"},
+        json={"session_id": "s1"},
+    )
+    assert reset.status_code == 200
+    assert pipeline.preprocessor.state_manager.reset_calls == ["s1"]

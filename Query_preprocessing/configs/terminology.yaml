@@ -1,0 +1,72 @@
+# Technical Terminology Dictionary for RAG Query Normalization
+# Preserves exact casing/identifiers and fixes common technical misspellings.
+
+canonical_terms:
+  - PagedAttention
+  - FlashAttention
+  - CUDA
+  - NVLink
+  - RDMA
+  - vLLM
+  - SGLang
+  - KV cache
+  - Prefill
+  - Decode
+  - H100
+  - A100
+  - L40S
+  - RTX 4050
+  - TensorRT-LLM
+  - NIM
+  - Milvus
+  - GPU_CAGRA
+  - cuVS
+  - BM25
+  - RRFRanker
+  - FineWeb-Edu
+  - Yukta
+  - Triton
+  - NCCL
+  - FP16
+  - BF16
+  - FP8
+  - INT8
+  - AWQ
+  - GPTQ
+
+# Case-insensitive whole-word/phrase typo -> canonical term mappings
+typo_aliases:
+  paged atention: PagedAttention
+  paged attention: PagedAttention
+  pagedattention: PagedAttention
+  flash atention: FlashAttention
+  flash attention: FlashAttention
+  flashattention: FlashAttention
+  kv cach: KV cache
+  kv-cach: KV cache
+  kv cache: KV cache
+  kvcache: KV cache
+  vllm: vLLM
+  sglang: SGLang
+  sg-lang: SGLang
+  cuda: CUDA
+  nvlink: NVLink
+  nv link: NVLink
+  rdma: RDMA
+  prefil: Prefill
+  deocde: Decode
+  tenosrrt: TensorRT-LLM
+  tensorrt llm: TensorRT-LLM
+  cagra: GPU_CAGRA
+  gpu cagra: GPU_CAGRA
+  cuvs: cuVS
+  bm 25: BM25
+  maneg: manage
+  manages memory: manages memory
+  memroy: memory
+  throuput: throughput
+  thruput: throughput
+  parralel: parallel
+  infernce: inference
+  attenton: attention
+  quantizaton: quantization
