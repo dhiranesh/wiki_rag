@@ -62,6 +62,17 @@ class _FakeChromaCollection:
     def count(self) -> int:
         return 550113
 
+    def get(self, where=None, include=None):
+        return {
+            "ids": ["docA_0", "docA_1", "docA_2"],
+            "documents": ["chunk A0", "chunk A1", "chunk A2 neighbor"],
+            "metadatas": [
+                {"doc_id": "docA", "source_file": "f1.parquet", "chunk_index": 0},
+                {"doc_id": "docA", "source_file": "f1.parquet", "chunk_index": 1},
+                {"doc_id": "docA", "source_file": "f1.parquet", "chunk_index": 2},
+            ],
+        }
+
     def query(self, query_embeddings, n_results, include):
         with self._lock:
             self.calls.append(query_embeddings[0])
@@ -101,6 +112,7 @@ def _build_test_pipeline(api_key: str = "") -> tuple[BackendRagPipeline, Backend
         rerank_top_n=2,
         merged_top_k=5,
         endpoint_api_key=api_key,
+        phoenix_enabled=False,
     )
     fake_col = _FakeChromaCollection()
     pipeline = BackendRagPipeline(
@@ -180,6 +192,7 @@ def test_phoenix_rag_eval_span_hierarchy_and_perf(monkeypatch) -> None:
         chroma_mode="inprocess",
         rerank_top_n=2,
         merged_top_k=5,
+        neighbor_window=1,
         phoenix_enabled=False,
     )
     fake_col = _FakeChromaCollection()
@@ -190,31 +203,48 @@ def test_phoenix_rag_eval_span_hierarchy_and_perf(monkeypatch) -> None:
         retriever=ChromaRetriever(cfg, collection=fake_col),
         rerankers=[_StubReranker(fail=False)],
     )
-    resp = pipeline.run(RagQueryRequest(query="Explain neural networks", session_id="phoenix-s1"))
+    monkeypatch.setattr(pipeline, "_synthesize_answer", lambda q, chunks, assembled_context=None: "Answer [1].")
+    resp = pipeline.run(
+        RagQueryRequest(query="Explain neural networks", session_id="phoenix-s1", generate_answer=True)
+    )
     assert len(resp.merged_chunks) == 3
+    assert resp.assembled_context
+    assert len(resp.citation_map) == 3
 
     spans = exporter.get_finished_spans()
     names = [s.name for s in spans]
     assert "backend.rag_pipeline" in names
+    assert "backend.query_preprocessing" in names
     assert "backend.embedding" in names
     assert "backend.chroma_search" in names
     assert names.count("backend.chroma_search.subquery") == 2
     assert "backend.rerank" in names
     assert names.count("backend.rerank.subquery") == 2
+    assert names.count("backend.cross_encoder.score") == 2
+    assert "backend.adjacent_chunks" in names
     assert "backend.query_merge" in names
+    assert "backend.context_assembly" in names
+    assert "backend.llm_synthesis" in names
 
     root = next(s for s in spans if s.name == "backend.rag_pipeline")
     assert root.attributes.get("session.id") == "phoenix-s1"
     assert "perf.total_ms" in root.attributes
+    assert "perf.adjacent_chunks_ms" in root.attributes
+    assert "perf.context_assembly_ms" in root.attributes
     assert "perf.chroma_search_ms" in root.attributes
     assert "perf.rerank_ms" in root.attributes
-    # Verify all child spans share the same trace_id
+    chroma_sub = next(s for s in spans if s.name == "backend.chroma_search.subquery")
+    assert chroma_sub.attributes.get("retrieval.documents.0.document.id") == "docA_0"
     assert all(s.context.trace_id == root.context.trace_id for s in spans)
 
 
 def test_openai_chat_completions_endpoint(monkeypatch) -> None:
     pipeline, cfg = _build_test_pipeline(api_key="secret-123")
-    monkeypatch.setattr(pipeline, "_synthesize_answer", lambda q, chunks: f"Synthesized answer for: {q}")
+    monkeypatch.setattr(
+        pipeline,
+        "_synthesize_answer",
+        lambda q, chunks, assembled_context=None: f"Synthesized answer for: {q}",
+    )
     app = create_app(pipeline=pipeline, config=cfg)
     client = TestClient(app)
 

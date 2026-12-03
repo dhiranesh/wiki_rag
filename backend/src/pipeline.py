@@ -1,8 +1,9 @@
-"""End-to-end parallel RAG pipeline orchestrator for the backend."""
+"""End-to-end 7-stage parallel RAG pipeline orchestrator with full Arize Phoenix tracing."""
 
 from __future__ import annotations
 
 import logging
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -20,6 +21,7 @@ from .connectors import (
     build_default_preprocessor,
     build_reranker_chain,
 )
+from .expander import ChromaAdjacentChunkExpander
 from .merger import QueryResultMerger
 from .models import (
     ChromaCandidate,
@@ -33,6 +35,8 @@ from .models import (
 from .tracing import (
     init_phoenix_tracing,
     phoenix_session_context,
+    safe_json_preview,
+    set_retrieval_documents_attributes,
     set_span_session_id,
     start_oi_span,
 )
@@ -41,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 class BackendRagPipeline:
-    """Connects Query_preprocessing -> bge-m3-embedding -> ChromaDB -> Rerank & Merge."""
+    """Connects Query_preprocessing -> bge-m3-embedding -> ChromaDB -> Rerank/CrossEncoder -> AdjacentChunks -> Merge/Assembly -> LLM."""
 
     def __init__(
         self,
@@ -50,6 +54,7 @@ class BackendRagPipeline:
         embedder: EmbedderProtocol | None = None,
         retriever: ChromaRetrieverProtocol | None = None,
         rerankers: list[RerankerProtocol] | None = None,
+        expander: ChromaAdjacentChunkExpander | None = None,
     ) -> None:
         self.config = config or get_backend_config()
         self._preprocessor = preprocessor
@@ -57,6 +62,10 @@ class BackendRagPipeline:
         self.retriever = retriever or ChromaRetriever(self.config)
         self.rerankers = (
             rerankers if rerankers is not None else build_reranker_chain(self.config)
+        )
+        self.expander = expander or ChromaAdjacentChunkExpander(
+            retriever=self.retriever,
+            neighbor_window=self.config.neighbor_window,
         )
         self.merger = QueryResultMerger(multi_hit_bonus=self.config.multi_hit_bonus)
 
@@ -121,23 +130,61 @@ class BackendRagPipeline:
                 scores: list[float] | None = None
                 reranker_used = "vector_score_fallback"
 
-                for reranker in self.rerankers:
-                    try:
-                        candidate_scores = reranker.score(subq.query, passages)
-                        if candidate_scores and len(candidate_scores) == len(candidates):
-                            scores = candidate_scores
-                            reranker_used = getattr(reranker, "model_name", type(reranker).__name__)
-                            break
-                    except Exception as exc:
-                        logger.warning(
-                            "Reranker %s failed for subquery %s: %s",
-                            type(reranker).__name__,
-                            subq.id,
-                            exc,
-                        )
+                # Stage 4b: Cross-Encoder Scoring child span
+                t_ce = time.perf_counter()
+                with start_oi_span(
+                    "backend.cross_encoder.score",
+                    "RERANKER",
+                    attributes={
+                        "rag.query_id": subq.id,
+                        "reranker.query": subq.query,
+                        "reranker.top_k": top_n,
+                        "input.value": safe_json_preview(
+                            {
+                                "query": subq.query,
+                                "passages_count": len(passages),
+                                "candidate_ids": [c.id for c in candidates[:15]],
+                            }
+                        ),
+                    },
+                ) as ce_span:
+                    for reranker in self.rerankers:
+                        try:
+                            candidate_scores = reranker.score(subq.query, passages)
+                            if candidate_scores and len(candidate_scores) == len(candidates):
+                                scores = candidate_scores
+                                reranker_used = getattr(
+                                    reranker, "model_name", type(reranker).__name__
+                                )
+                                break
+                        except Exception as exc:
+                            logger.warning(
+                                "Reranker %s failed for subquery %s: %s",
+                                type(reranker).__name__,
+                                subq.id,
+                                exc,
+                            )
 
-                if scores is None:
-                    scores = [c.vector_score for c in candidates]
+                    if scores is None:
+                        scores = [c.vector_score for c in candidates]
+
+                    ce_ms = round((time.perf_counter() - t_ce) * 1000.0, 2)
+                    if ce_span is not None:
+                        ce_span.set_attribute("reranker.model_name", reranker_used)
+                        ce_span.set_attribute("perf.duration_ms", ce_ms)
+                        ce_span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                [
+                                    {
+                                        "id": c.id,
+                                        "vector_score": c.vector_score,
+                                        "cross_encoder_score": round(float(sc), 6),
+                                    }
+                                    for c, sc in zip(candidates[:15], scores[:15])
+                                ]
+                            ),
+                        )
 
                 reranked = [
                     RerankedCandidate(
@@ -152,7 +199,41 @@ class BackendRagPipeline:
                 if span is not None:
                     span.set_attribute("reranker.model_name", reranker_used)
                     span.set_attribute("reranker.output_count", len(top_reranked))
-                    span.set_attribute("perf.duration_ms", round((time.perf_counter() - t0) * 1000.0, 2))
+                    span.set_attribute(
+                        "perf.duration_ms", round((time.perf_counter() - t0) * 1000.0, 2)
+                    )
+                    span.set_attribute(
+                        "output.value",
+                        safe_json_preview(
+                            [
+                                {
+                                    "id": r.id,
+                                    "doc_id": r.doc_id,
+                                    "chunk_index": r.chunk_index,
+                                    "rerank_score": r.rerank_score,
+                                    "vector_score": r.vector_score,
+                                    "text_preview": r.document[:160],
+                                }
+                                for r in top_reranked
+                            ]
+                        ),
+                    )
+                    set_retrieval_documents_attributes(
+                        span,
+                        [
+                            {
+                                "id": r.id,
+                                "content": r.document,
+                                "score": r.rerank_score,
+                                "metadata": {
+                                    **r.metadata,
+                                    "vector_score": r.vector_score,
+                                    "rerank_score": r.rerank_score,
+                                },
+                            }
+                            for r in top_reranked
+                        ],
+                    )
                 return SubqueryRetrievalResult(
                     query_id=subq.id,
                     query_text=subq.query,
@@ -163,7 +244,38 @@ class BackendRagPipeline:
             if token is not None:
                 otel_context.detach(token)
 
-    def _synthesize_answer(self, original_query: str, chunks: list[MergedChunk]) -> str:
+    def _assemble_context(
+        self,
+        original_query: str,
+        chunks: list[MergedChunk],
+    ) -> tuple[str, dict[int, dict[str, Any]]]:
+        """Build citation-numbered context bundle and citation_map from merged chunks."""
+        context_lines: list[str] = []
+        citation_map: dict[int, dict[str, Any]] = {}
+        for idx, ch in enumerate(chunks, start=1):
+            span_label = ch.chunk_span or str(ch.chunk_index)
+            context_lines.append(
+                f"[{idx}] (source={ch.source_file}, doc_id={ch.doc_id}, chunks={span_label})\n"
+                f"{ch.document}"
+            )
+            citation_map[idx] = {
+                "id": ch.id,
+                "doc_id": ch.doc_id,
+                "source_file": ch.source_file,
+                "chunk_index": ch.chunk_index,
+                "chunk_span": span_label,
+                "merge_score": ch.merge_score,
+                "matched_query_ids": ch.matched_query_ids,
+            }
+        assembled_context = "\n\n".join(context_lines)
+        return assembled_context, citation_map
+
+    def _synthesize_answer(
+        self,
+        original_query: str,
+        chunks: list[MergedChunk],
+        assembled_context: str | None = None,
+    ) -> str:
         api_key = self.config.effective_nim_key
         or_key = self.config.openrouter_api_key.strip()
         if (not api_key and not or_key) or not chunks:
@@ -172,20 +284,16 @@ class BackendRagPipeline:
         from yukta import AgentConfig, SystemPrompt, create_agent
         from yukta.core.Clients import RemoteEndpointClient
 
-        context_lines = [
-            f"[{idx}] (source={ch.source_file}, doc_id={ch.doc_id}, chunk={ch.chunk_index})\n{ch.document}"
-            for idx, ch in enumerate(chunks, start=1)
-        ]
-        human_prompt = (
-            f"Question: {original_query}\n\n"
-            f"Context:\n" + "\n\n".join(context_lines)
-        )
-        system_prompt = SystemPrompt(
-            "backend_rag_system",
+        if assembled_context is None:
+            assembled_context, _ = self._assemble_context(original_query, chunks)
+
+        human_prompt = f"Question: {original_query}\n\nContext:\n{assembled_context}"
+        system_text = (
             "Answer the user question using ONLY the provided context passages. "
             "Cite sources inline as [1], [2], etc. If the context does not contain "
-            "enough information, say so clearly.",
+            "enough information, say so clearly."
         )
+        system_prompt = SystemPrompt("backend_rag_system", system_text)
 
         def _invoke_with_client(client: Any, timeout_s: int) -> str:
             agent = create_agent(
@@ -265,21 +373,43 @@ class BackendRagPipeline:
             ) as root_span:
                 # Stage 1: Query Preprocessing
                 t_qp = time.perf_counter()
-                preprocessed = self.preprocessor.preprocess(
-                    query=request.query, session_id=request.session_id
-                )
-                qp_ms = (time.perf_counter() - t_qp) * 1000.0
-
-                decomposed = [
-                    SubqueryItem(id=d.id, query=d.query)
-                    for d in getattr(preprocessed, "decomposed_queries", [])
-                    if getattr(d, "query", "").strip()
-                ]
-                if not decomposed:
-                    decomposed = [SubqueryItem(id="q1", query=preprocessed.structured_query)]
+                with start_oi_span(
+                    "backend.query_preprocessing",
+                    "CHAIN",
+                    attributes={"input.value": request.query, "session.id": request.session_id},
+                ) as qp_span:
+                    preprocessed = self.preprocessor.preprocess(
+                        query=request.query, session_id=request.session_id
+                    )
+                    qp_ms = (time.perf_counter() - t_qp) * 1000.0
+                    decomposed = [
+                        SubqueryItem(id=d.id, query=d.query)
+                        for d in getattr(preprocessed, "decomposed_queries", [])
+                        if getattr(d, "query", "").strip()
+                    ]
+                    if not decomposed:
+                        decomposed = [SubqueryItem(id="q1", query=preprocessed.structured_query)]
+                    if qp_span is not None:
+                        qp_span.set_attribute("qp.subquery_count", len(decomposed))
+                        qp_span.set_attribute(
+                            "qp.provider",
+                            getattr(self.preprocessor, "last_provider_used", "nim"),
+                        )
+                        qp_span.set_attribute("perf.duration_ms", round(qp_ms, 2))
+                        qp_span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                {
+                                    "original_query": preprocessed.original_query,
+                                    "structured_query": preprocessed.structured_query,
+                                    "decomposed_queries": [d.model_dump() for d in decomposed],
+                                }
+                            ),
+                        )
 
                 # Stage 2: Parallel / Batched Embedding
                 t_emb = time.perf_counter()
+                query_texts = [s.query for s in decomposed]
                 with start_oi_span(
                     "backend.embedding",
                     "EMBEDDING",
@@ -287,14 +417,29 @@ class BackendRagPipeline:
                         "embedding.model_name": "bge-m3-FP16.gguf",
                         "embedding.query_count": len(decomposed),
                         "embedding.mode": self.config.embed_mode,
+                        "input.value": safe_json_preview(query_texts),
                     },
                 ) as emb_span:
-                    embeddings = self.embedder.embed_queries([s.query for s in decomposed])
+                    embeddings = self.embedder.embed_queries(query_texts)
                     emb_ms = (time.perf_counter() - t_emb) * 1000.0
                     if emb_span is not None:
                         emb_span.set_attribute("perf.duration_ms", round(emb_ms, 2))
                         if embeddings:
                             emb_span.set_attribute("embedding.dim", len(embeddings[0]))
+                        emb_span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                [
+                                    {
+                                        "query_id": subq.id,
+                                        "dim": len(vec),
+                                        "l2_norm": round(math.sqrt(sum(x * x for x in vec)), 6),
+                                        "preview_5d": [round(float(x), 6) for x in vec[:5]],
+                                    }
+                                    for subq, vec in zip(decomposed, embeddings)
+                                ]
+                            ),
+                        )
 
                 # Stage 3: Parallel ChromaDB Vector Search
                 t_db = time.perf_counter()
@@ -306,6 +451,7 @@ class BackendRagPipeline:
                         "retriever.collection": self.config.chroma_collection,
                         "retriever.subquery_count": len(decomposed),
                         "retriever.top_k": top_k,
+                        "input.value": safe_json_preview([d.model_dump() for d in decomposed]),
                     },
                 ) as db_span:
                     candidates_by_qid = self.retriever.search_parallel(
@@ -318,8 +464,20 @@ class BackendRagPipeline:
                         total_hits = sum(len(v) for v in candidates_by_qid.values())
                         db_span.set_attribute("retriever.total_hits", total_hits)
                         db_span.set_attribute("perf.duration_ms", round(db_ms, 2))
+                        db_span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                {
+                                    qid: {
+                                        "hits_count": len(hits),
+                                        "top_ids": [h.id for h in hits[:5]],
+                                    }
+                                    for qid, hits in candidates_by_qid.items()
+                                }
+                            ),
+                        )
 
-                # Stage 4: Parallel Per-Subquery Reranking
+                # Stage 4: Parallel Per-Subquery Reranking + Cross-Encoder
                 t_rr = time.perf_counter()
                 top_n = request.rerank_top_n or self.config.rerank_top_n
                 parent_ctx = otel_context.get_current()
@@ -329,6 +487,9 @@ class BackendRagPipeline:
                     attributes={
                         "reranker.subquery_count": len(decomposed),
                         "reranker.top_n": top_n,
+                        "input.value": safe_json_preview(
+                            {qid: len(cands) for qid, cands in candidates_by_qid.items()}
+                        ),
                     },
                 ) as rr_span:
                     if len(decomposed) == 1:
@@ -357,16 +518,45 @@ class BackendRagPipeline:
                     rr_ms = (time.perf_counter() - t_rr) * 1000.0
                     if rr_span is not None:
                         rr_span.set_attribute("perf.duration_ms", round(rr_ms, 2))
+                        rr_span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                [
+                                    {
+                                        "query_id": sr.query_id,
+                                        "reranked_count": len(sr.reranked),
+                                        "top_ids": [r.id for r in sr.reranked],
+                                    }
+                                    for sr in subquery_results
+                                ]
+                            ),
+                        )
 
-                # Stage 5: Query Merging & Deduplication
+                # Stage 5: Adjacent Chunk Expansion
+                t_exp = time.perf_counter()
+                subquery_results, neighbors_fetched = self.expander.expand(subquery_results)
+                exp_ms = (time.perf_counter() - t_exp) * 1000.0
+
+                # Stage 6a: Query Merging & Deduplication
                 t_merge = time.perf_counter()
                 merged_top_k = request.merged_top_k or self.config.merged_top_k
+                input_chunks_count = sum(len(sr.reranked) for sr in subquery_results)
                 with start_oi_span(
                     "backend.query_merge",
                     "CHAIN",
                     attributes={
                         "merge.subquery_count": len(subquery_results),
+                        "merge.input_chunks_count": input_chunks_count,
                         "merge.target_top_k": merged_top_k,
+                        "input.value": safe_json_preview(
+                            [
+                                {
+                                    "query_id": sr.query_id,
+                                    "ids": [r.id for r in sr.reranked],
+                                }
+                                for sr in subquery_results
+                            ]
+                        ),
                     },
                 ) as merge_span:
                     merged_chunks = self.merger.merge(
@@ -375,10 +565,53 @@ class BackendRagPipeline:
                     )
                     merge_ms = (time.perf_counter() - t_merge) * 1000.0
                     if merge_span is not None:
-                        merge_span.set_attribute("merge.output_chunks", len(merged_chunks))
+                        merge_span.set_attribute("merge.output_chunks_count", len(merged_chunks))
+                        merge_span.set_attribute(
+                            "merge.dedup_removed_count",
+                            max(0, input_chunks_count - len(merged_chunks)),
+                        )
                         merge_span.set_attribute("perf.duration_ms", round(merge_ms, 2))
+                        merge_span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                [
+                                    {
+                                        "id": m.id,
+                                        "doc_id": m.doc_id,
+                                        "chunk_span": m.chunk_span or str(m.chunk_index),
+                                        "merge_score": m.merge_score,
+                                        "hit_count": m.hit_count,
+                                        "matched_query_ids": m.matched_query_ids,
+                                    }
+                                    for m in merged_chunks
+                                ]
+                            ),
+                        )
 
-                # Stage 6: Optional Grounded Answer Synthesis
+                # Stage 6b: Context Assembly
+                t_asm = time.perf_counter()
+                with start_oi_span(
+                    "backend.context_assembly",
+                    "CHAIN",
+                    attributes={
+                        "assembly.merged_chunks_count": len(merged_chunks),
+                        "input.value": safe_json_preview([m.id for m in merged_chunks]),
+                    },
+                ) as asm_span:
+                    assembled_context, citation_map = self._assemble_context(
+                        preprocessed.original_query, merged_chunks
+                    )
+                    asm_ms = (time.perf_counter() - t_asm) * 1000.0
+                    if asm_span is not None:
+                        asm_span.set_attribute("assembly.citation_count", len(citation_map))
+                        asm_span.set_attribute("assembly.char_count", len(assembled_context))
+                        asm_span.set_attribute(
+                            "assembly.approx_tokens", max(0, len(assembled_context) // 4)
+                        )
+                        asm_span.set_attribute("perf.duration_ms", round(asm_ms, 2))
+                        asm_span.set_attribute("output.value", assembled_context[:4000])
+
+                # Stage 7: Optional Grounded Answer Synthesis
                 answer = ""
                 llm_ms = 0.0
                 if request.generate_answer:
@@ -389,13 +622,20 @@ class BackendRagPipeline:
                         attributes={
                             "llm.model_name": self.config.nim_model,
                             "llm.context_chunks": len(merged_chunks),
-                            "input.value": preprocessed.original_query,
+                            "input.value": (
+                                f"Question: {preprocessed.original_query}\n\n"
+                                f"Context:\n{assembled_context[:3500]}"
+                            ),
                         },
                     ) as llm_span:
-                        answer = self._synthesize_answer(preprocessed.original_query, merged_chunks)
+                        answer = self._synthesize_answer(
+                            preprocessed.original_query,
+                            merged_chunks,
+                            assembled_context=assembled_context,
+                        )
                         llm_ms = (time.perf_counter() - t_llm) * 1000.0
                         if llm_span is not None:
-                            llm_span.set_attribute("output.value", answer[:2000])
+                            llm_span.set_attribute("output.value", answer[:4000])
                             llm_span.set_attribute("perf.duration_ms", round(llm_ms, 2))
 
                 total_ms = (time.perf_counter() - t0) * 1000.0
@@ -404,17 +644,22 @@ class BackendRagPipeline:
                     "embedding_ms": round(emb_ms, 2),
                     "chroma_search_ms": round(db_ms, 2),
                     "rerank_ms": round(rr_ms, 2),
+                    "adjacent_chunks_ms": round(exp_ms, 2),
                     "merge_ms": round(merge_ms, 2),
+                    "context_assembly_ms": round(asm_ms, 2),
                     "llm_synthesis_ms": round(llm_ms, 2),
                     "total_ms": round(total_ms, 2),
                 }
                 if root_span is not None:
                     root_span.set_attribute("rag.subquery_count", len(decomposed))
+                    root_span.set_attribute("rag.neighbors_fetched", neighbors_fetched)
                     root_span.set_attribute("rag.merged_chunks_count", len(merged_chunks))
                     for k, v in timings.items():
                         root_span.set_attribute(f"perf.{k}", v)
-                    if answer:
-                        root_span.set_attribute("output.value", answer[:2000])
+                    root_span.set_attribute(
+                        "output.value",
+                        answer[:2000] if answer else assembled_context[:2000],
+                    )
 
                 return RagQueryResponse(
                     original_query=preprocessed.original_query,
@@ -422,6 +667,8 @@ class BackendRagPipeline:
                     decomposed_queries=decomposed,
                     subquery_results=subquery_results,
                     merged_chunks=merged_chunks,
+                    assembled_context=assembled_context,
+                    citation_map=citation_map,
                     answer=answer,
                     timings_ms=timings,
                 )

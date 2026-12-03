@@ -60,8 +60,9 @@ class BackendConfig(BaseSettings):
     rerank_top_n: int = Field(default=8, ge=1, le=50)
     rerank_max_passage_chars: int = 1800
 
-    # Parallelism & Query Merging
+    # Parallelism, Adjacent Expansion & Query Merging
     max_workers: int = Field(default=6, ge=1, le=32)
+    neighbor_window: int = Field(default=1, ge=0, le=3)
     multi_hit_bonus: float = 0.05
     merged_top_k: int = Field(default=15, ge=1, le=100)
 
@@ -82,8 +83,8 @@ class BackendConfig(BaseSettings):
     # Arize Phoenix Observability (Rag_eval)
     phoenix_enabled: bool = True
     phoenix_project_name: str = "Rag_eval"
-    phoenix_collector_endpoint: str | None = None
-    phoenix_protocol: Literal["http/protobuf", "grpc"] | None = None
+    phoenix_collector_endpoint: str | None = "http://localhost:6006/v1/traces"
+    phoenix_protocol: Literal["http/protobuf", "grpc"] | None = "http/protobuf"
     phoenix_batch: bool = False
     phoenix_api_key: str = Field(default="", repr=False)
     phoenix_verbose: bool = False

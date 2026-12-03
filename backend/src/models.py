@@ -55,6 +55,8 @@ class ChromaCandidate(BaseModel):
 class RerankedCandidate(ChromaCandidate):
     query_id: str
     rerank_score: float
+    adjacent_chunks_added: int = 0
+    chunk_span: str = ""
 
 
 class MergedChunk(BaseModel):
@@ -72,6 +74,8 @@ class MergedChunk(BaseModel):
     vector_score: float
     matched_query_ids: list[str]
     hit_count: int
+    adjacent_chunks_added: int = 0
+    chunk_span: str = ""
 
 
 class SubqueryRetrievalResult(BaseModel):
@@ -102,5 +106,7 @@ class RagQueryResponse(BaseModel):
     decomposed_queries: list[SubqueryItem]
     subquery_results: list[SubqueryRetrievalResult]
     merged_chunks: list[MergedChunk]
+    assembled_context: str = ""
+    citation_map: dict[int, dict[str, Any]] = Field(default_factory=dict)
     answer: str = ""
     timings_ms: dict[str, float] = Field(default_factory=dict)

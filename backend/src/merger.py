@@ -58,6 +58,8 @@ class QueryResultMerger:
                     vector_score=cand.vector_score,
                     matched_query_ids=entry["matched_query_ids"],
                     hit_count=hit_count,
+                    adjacent_chunks_added=cand.adjacent_chunks_added,
+                    chunk_span=cand.chunk_span,
                 )
             )
 

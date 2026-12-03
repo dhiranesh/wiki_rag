@@ -14,7 +14,7 @@ from opentelemetry import context as otel_context
 
 from .config import BackendConfig, WORKSPACE_ROOT
 from .models import ChromaCandidate, SubqueryItem
-from .tracing import start_oi_span
+from .tracing import safe_json_preview, set_retrieval_documents_attributes, start_oi_span
 
 YUKTA_ROOT = WORKSPACE_ROOT / "yukta"
 for _p in (WORKSPACE_ROOT, YUKTA_ROOT):
@@ -105,11 +105,14 @@ def build_default_preprocessor(
             self._primary = primary
             self._fallback = fallback
             self.state_manager = primary.state_manager
+            self.last_provider_used = "nim"
 
         def preprocess(self, query: str, session_id: str = "default") -> Any:
             try:
+                self.last_provider_used = "nim"
                 return self._primary.preprocess(query=query, session_id=session_id)
             except Exception:
+                self.last_provider_used = "openrouter"
                 return self._fallback.preprocess(query=query, session_id=session_id)
 
     return _FallbackPreprocessor(primary_qp, fallback_qp)
@@ -312,6 +315,34 @@ class ChromaRetriever:
                         span.set_attribute("perf.duration_ms", elapsed_ms)
                         if hits:
                             span.set_attribute("retriever.top_vector_score", hits[0].vector_score)
+                        span.set_attribute(
+                            "output.value",
+                            safe_json_preview(
+                                [
+                                    {
+                                        "id": h.id,
+                                        "source_file": h.source_file,
+                                        "doc_id": h.doc_id,
+                                        "chunk_index": h.chunk_index,
+                                        "vector_score": h.vector_score,
+                                        "text_preview": h.document[:160],
+                                    }
+                                    for h in hits[:10]
+                                ]
+                            ),
+                        )
+                        set_retrieval_documents_attributes(
+                            span,
+                            [
+                                {
+                                    "id": h.id,
+                                    "content": h.document,
+                                    "score": h.vector_score,
+                                    "metadata": h.metadata,
+                                }
+                                for h in hits
+                            ],
+                        )
                     return qid, hits
             finally:
                 otel_context.detach(token)
