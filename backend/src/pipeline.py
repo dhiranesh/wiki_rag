@@ -204,8 +204,16 @@ class BackendRagPipeline:
             )
             result = agent.run(human_prompt)
             if isinstance(result, dict):
-                return str(result.get("response", "")).strip()
-            return str(getattr(result, "response", result)).strip()
+                if result.get("success") is False:
+                    raise RuntimeError(result.get("error") or "Yukta agent synthesis failed.")
+                text = str(result.get("response", "")).strip()
+                if not text:
+                    raise RuntimeError("Yukta agent synthesis returned an empty response.")
+                return text
+            text = str(getattr(result, "response", result)).strip()
+            if not text:
+                raise RuntimeError("Yukta agent synthesis returned an empty response.")
+            return text
 
         if api_key:
             extra: dict[str, Any] = {}
