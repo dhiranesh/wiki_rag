@@ -210,3 +210,38 @@ def test_phoenix_rag_eval_span_hierarchy_and_perf(monkeypatch) -> None:
     assert "perf.rerank_ms" in root.attributes
     # Verify all child spans share the same trace_id
     assert all(s.context.trace_id == root.context.trace_id for s in spans)
+
+
+def test_openai_chat_completions_endpoint(monkeypatch) -> None:
+    pipeline, cfg = _build_test_pipeline(api_key="secret-123")
+    monkeypatch.setattr(pipeline, "_synthesize_answer", lambda q, chunks: f"Synthesized answer for: {q}")
+    app = create_app(pipeline=pipeline, config=cfg)
+    client = TestClient(app)
+
+    models = client.get("/v1/models")
+    assert models.status_code == 200
+    assert models.json()["data"][0]["id"] == "wiki-rag"
+
+    chat = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-123"},
+        json={
+            "model": "wiki-rag",
+            "messages": [{"role": "user", "content": "What is backpropagation?"}],
+            "stream": False,
+        },
+    )
+    assert chat.status_code == 200
+    assert chat.json()["choices"][0]["message"]["content"] == "Synthesized answer for: What is backpropagation?"
+
+    stream_res = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-123"},
+        json={
+            "model": "wiki-rag",
+            "messages": [{"role": "user", "content": "Stream test"}],
+            "stream": True,
+        },
+    )
+    assert stream_res.status_code == 200
+    assert "data: [DONE]" in stream_res.text

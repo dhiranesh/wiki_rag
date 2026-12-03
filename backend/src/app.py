@@ -3,17 +3,54 @@
 from __future__ import annotations
 
 import hmac
+import json
+import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from .config import BackendConfig, get_backend_config
 from .models import RagQueryRequest, RagQueryResponse, ResetSessionRequest
 from .pipeline import BackendRagPipeline
 from .tracing import is_tracing_active, shutdown_phoenix_tracing
+
+
+class ChatMessageInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    role: str
+    content: Any
+
+
+class OpenAIChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    model: str = "wiki-rag"
+    messages: list[ChatMessageInput] = Field(min_length=1)
+    stream: bool = False
+    user: str | None = None
+
+
+def _extract_user_query(messages: list[ChatMessageInput]) -> str:
+    for msg in reversed(messages):
+        if msg.role == "user":
+            if isinstance(msg.content, str):
+                text = msg.content.strip()
+            elif isinstance(msg.content, list):
+                text = " ".join(
+                    str(part.get("text", ""))
+                    for part in msg.content
+                    if isinstance(part, dict)
+                ).strip()
+            else:
+                text = str(msg.content).strip()
+            if text:
+                return text
+    raise HTTPException(status_code=400, detail="No non-empty user message found in messages.")
 
 
 def create_app(
@@ -109,6 +146,96 @@ def create_app(
     def reset_session(request: ResetSessionRequest) -> dict[str, str]:
         rag_pipeline.reset_session(request.session_id)
         return {"status": "reset", "session_id": request.session_id}
+
+    @app.get("/v1/models")
+    def list_models() -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": "wiki-rag",
+                    "object": "model",
+                    "created": int(time.time()),
+                    "owned_by": "wiki_rag",
+                }
+            ],
+        }
+
+    @app.post("/v1/chat/completions")
+    def openai_chat_completions(
+        request: OpenAIChatCompletionRequest,
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> Any:
+        expected = cfg.endpoint_api_key.strip()
+        if expected:
+            bearer = ""
+            if authorization and authorization.lower().startswith("bearer "):
+                bearer = authorization[7:].strip()
+            candidate = (x_api_key or bearer).strip()
+            if not candidate or not hmac.compare_digest(candidate, expected):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or missing API key.",
+                )
+
+        query_text = _extract_user_query(request.messages)
+        session_id = (request.user or "phoenix-chat").strip() or "phoenix-chat"
+        rag_resp = rag_pipeline.run(
+            RagQueryRequest(
+                query=query_text,
+                session_id=session_id,
+                generate_answer=True,
+            )
+        )
+        answer_text = rag_resp.answer or (
+            "\n\n".join(f"[{i+1}] {c.document}" for i, c in enumerate(rag_resp.merged_chunks))
+        )
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+
+        if request.stream:
+            def _event_stream():
+                first_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": request.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": answer_text},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
+                stop_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(stop_chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_event_stream(), media_type="text/event-stream")
+
+        return {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": request.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": answer_text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
 
     return app
 

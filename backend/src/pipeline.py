@@ -74,7 +74,13 @@ class BackendRagPipeline:
     @property
     def preprocessor(self) -> QueryPreprocessorProtocol:
         if self._preprocessor is None:
-            self._preprocessor = build_default_preprocessor()
+            self._preprocessor = build_default_preprocessor(
+                disable_thinking=self.config.nim_disable_thinking,
+                openrouter_api_key=self.config.openrouter_api_key,
+                openrouter_base_url=self.config.openrouter_base_url,
+                openrouter_model=self.config.openrouter_model,
+                nim_timeout=self.config.nim_timeout,
+            )
         return self._preprocessor
 
     def reset_session(self, session_id: str) -> None:
@@ -159,7 +165,8 @@ class BackendRagPipeline:
 
     def _synthesize_answer(self, original_query: str, chunks: list[MergedChunk]) -> str:
         api_key = self.config.effective_nim_key
-        if not api_key or not chunks:
+        or_key = self.config.openrouter_api_key.strip()
+        if (not api_key and not or_key) or not chunks:
             return ""
 
         from yukta import AgentConfig, SystemPrompt, create_agent
@@ -173,40 +180,66 @@ class BackendRagPipeline:
             f"Question: {original_query}\n\n"
             f"Context:\n" + "\n\n".join(context_lines)
         )
+        system_prompt = SystemPrompt(
+            "backend_rag_system",
+            "Answer the user question using ONLY the provided context passages. "
+            "Cite sources inline as [1], [2], etc. If the context does not contain "
+            "enough information, say so clearly.",
+        )
 
-        client = RemoteEndpointClient(
-            model_name=self.config.nim_model,
-            base_url=self.config.nim_base_url,
-            api_key=api_key,
-            endpoint=self.config.nim_endpoint,
-            temperature=self.config.nim_temperature,
-            max_tokens=self.config.nim_max_tokens,
-            stream=False,
-            timeout=self.config.nim_timeout,
-        )
-        agent = create_agent(
-            name="BackendRagSynthesisAgent",
-            system_prompt=SystemPrompt(
-                "backend_rag_system",
-                "Answer the user question using ONLY the provided context passages. "
-                "Cite sources inline as [1], [2], etc. If the context does not contain "
-                "enough information, say so clearly.",
-            ),
-            llm_client=client,
-            config=AgentConfig(
+        def _invoke_with_client(client: Any, timeout_s: int) -> str:
+            agent = create_agent(
+                name="BackendRagSynthesisAgent",
+                system_prompt=system_prompt,
+                llm_client=client,
+                config=AgentConfig(
+                    temperature=self.config.nim_temperature,
+                    timeout=timeout_s,
+                    enable_logging=False,
+                    enable_memory_logging=False,
+                    auto_save_chat=False,
+                    auto_save_chat_history=False,
+                    verbose=False,
+                ),
+            )
+            result = agent.run(human_prompt)
+            if isinstance(result, dict):
+                return str(result.get("response", "")).strip()
+            return str(getattr(result, "response", result)).strip()
+
+        if api_key:
+            extra: dict[str, Any] = {}
+            if self.config.nim_disable_thinking:
+                extra["chat_template_kwargs"] = {"enable_thinking": False}
+            nim_client = RemoteEndpointClient(
+                model_name=self.config.nim_model,
+                base_url=self.config.nim_base_url,
+                api_key=api_key,
+                endpoint=self.config.nim_endpoint,
                 temperature=self.config.nim_temperature,
+                max_tokens=self.config.nim_max_tokens,
+                stream=False,
                 timeout=self.config.nim_timeout,
-                enable_logging=False,
-                enable_memory_logging=False,
-                auto_save_chat=False,
-                auto_save_chat_history=False,
-                verbose=False,
-            ),
+                **extra,
+            )
+            try:
+                return _invoke_with_client(nim_client, self.config.nim_timeout)
+            except Exception as exc:
+                logger.warning("NIM synthesis failed (%s); trying OpenRouter fallback.", exc)
+                if not or_key:
+                    raise
+
+        or_client = RemoteEndpointClient(
+            model_name=self.config.openrouter_model.strip(),
+            base_url=self.config.openrouter_base_url.rstrip("/"),
+            api_key=or_key,
+            endpoint="/chat/completions",
+            temperature=self.config.nim_temperature,
+            max_tokens=max(self.config.nim_max_tokens, 2048),
+            stream=False,
+            timeout=60,
         )
-        result = agent.run(human_prompt)
-        if isinstance(result, dict):
-            return str(result.get("response", "")).strip()
-        return str(getattr(result, "response", result)).strip()
+        return _invoke_with_client(or_client, 60)
 
     def run(self, request: RagQueryRequest) -> RagQueryResponse:
         t0 = time.perf_counter()

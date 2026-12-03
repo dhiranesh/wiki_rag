@@ -45,13 +45,74 @@ class RerankerProtocol(Protocol):
     def score(self, query: str, passages: list[str]) -> list[float]: ...
 
 
-def build_default_preprocessor() -> QueryPreprocessorProtocol:
-    """Instantiate QueryPreprocessor from Query_preprocessing without modifying it."""
+def build_default_preprocessor(
+    disable_thinking: bool = True,
+    openrouter_api_key: str = "",
+    openrouter_base_url: str = "https://openrouter.ai/api/v1",
+    openrouter_model: str = "~recursive/flint-latest:free",
+    nim_timeout: int = 30,
+) -> QueryPreprocessorProtocol:
+    """Instantiate QueryPreprocessor with NIM primary and optional OpenRouter fallback."""
     from Query_preprocessing.src.config import QueryPreprocessorSettings
     from Query_preprocessing.src.pipeline import QueryPreprocessor
+    from Query_preprocessing.src.yukta_client import YuktaQueryAgent
+    from yukta.core.Clients import RemoteEndpointClient
 
-    # Force stream=False to avoid Yukta RemoteEndpointClient SSE bytes/str decoding issue.
-    return QueryPreprocessor(settings=QueryPreprocessorSettings(nim_stream=False))
+    qp_settings = QueryPreprocessorSettings(nim_stream=False)
+    extra: dict[str, Any] = {}
+    if disable_thinking:
+        extra["chat_template_kwargs"] = {"enable_thinking": False}
+
+    primary_timeout = min(qp_settings.nim_timeout, nim_timeout) if openrouter_api_key.strip() else qp_settings.nim_timeout
+    primary_client = RemoteEndpointClient(
+        model_name=qp_settings.nim_model,
+        base_url=qp_settings.nim_base_url,
+        api_key=qp_settings.nim_api_key,
+        endpoint=qp_settings.nim_endpoint,
+        temperature=qp_settings.nim_temperature,
+        top_p=qp_settings.nim_top_p,
+        max_tokens=qp_settings.nim_max_tokens,
+        stream=False,
+        timeout=primary_timeout,
+        **extra,
+    )
+    primary_qp = QueryPreprocessor(
+        settings=qp_settings,
+        yukta_agent=YuktaQueryAgent(settings=qp_settings, llm_client=primary_client),
+    )
+
+    if not openrouter_api_key.strip():
+        return primary_qp
+
+    fallback_client = RemoteEndpointClient(
+        model_name=openrouter_model.strip(),
+        base_url=openrouter_base_url.rstrip("/"),
+        api_key=openrouter_api_key.strip(),
+        endpoint="/chat/completions",
+        temperature=qp_settings.nim_temperature,
+        max_tokens=2048,
+        stream=False,
+        timeout=60,
+    )
+    fallback_qp = QueryPreprocessor(
+        settings=qp_settings,
+        state_manager=primary_qp.state_manager,
+        yukta_agent=YuktaQueryAgent(settings=qp_settings, llm_client=fallback_client),
+    )
+
+    class _FallbackPreprocessor:
+        def __init__(self, primary: QueryPreprocessor, fallback: QueryPreprocessor) -> None:
+            self._primary = primary
+            self._fallback = fallback
+            self.state_manager = primary.state_manager
+
+        def preprocess(self, query: str, session_id: str = "default") -> Any:
+            try:
+                return self._primary.preprocess(query=query, session_id=session_id)
+            except Exception:
+                return self._fallback.preprocess(query=query, session_id=session_id)
+
+    return _FallbackPreprocessor(primary_qp, fallback_qp)
 
 
 class BgeM3EmbedderAdapter:

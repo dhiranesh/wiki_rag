@@ -71,7 +71,13 @@ class BackendConfig(BaseSettings):
     nim_model: str = "z-ai/glm-5.3-flash"
     nim_temperature: float = 0.2
     nim_max_tokens: int = 1024
-    nim_timeout: int = 60
+    nim_timeout: int = 30
+    nim_disable_thinking: bool = True
+
+    # OpenRouter Fallback for LLM stages (preprocessing & synthesis)
+    openrouter_api_key: str = Field(default="", repr=False)
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "~recursive/flint-latest:free"
 
     # Arize Phoenix Observability (Rag_eval)
     phoenix_enabled: bool = True
