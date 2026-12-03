@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import BackendConfig, get_backend_config
 from .models import RagQueryRequest, RagQueryResponse, ResetSessionRequest
 from .pipeline import BackendRagPipeline
+from .tracing import is_tracing_active, shutdown_phoenix_tracing
 
 
 def create_app(
@@ -30,6 +31,8 @@ def create_app(
             if hasattr(rag_pipeline.retriever, "get_collection"):
                 rag_pipeline.retriever.get_collection()
         yield
+        if cfg.phoenix_enabled:
+            shutdown_phoenix_tracing()
 
     app = FastAPI(
         title="Unified RAG Backend API",
@@ -86,6 +89,9 @@ def create_app(
             "embed_loaded": getattr(rag_pipeline.embedder, "is_loaded", False),
             "rerank_backend": cfg.rerank_backend,
             "rerankers_configured": len(rag_pipeline.rerankers),
+            "phoenix_enabled": cfg.phoenix_enabled,
+            "phoenix_project_name": cfg.phoenix_project_name,
+            "phoenix_active": is_tracing_active(),
         }
 
     @app.post(

@@ -5,6 +5,9 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from opentelemetry import context as otel_context
 
 from .config import BackendConfig, get_backend_config
 from .connectors import (
@@ -26,6 +29,12 @@ from .models import (
     RerankedCandidate,
     SubqueryItem,
     SubqueryRetrievalResult,
+)
+from .tracing import (
+    init_phoenix_tracing,
+    phoenix_session_context,
+    set_span_session_id,
+    start_oi_span,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,6 +60,17 @@ class BackendRagPipeline:
         )
         self.merger = QueryResultMerger(multi_hit_bonus=self.config.multi_hit_bonus)
 
+        if self.config.phoenix_enabled:
+            init_phoenix_tracing(
+                project_name=self.config.phoenix_project_name,
+                endpoint=self.config.phoenix_collector_endpoint,
+                batch=self.config.phoenix_batch,
+                protocol=self.config.phoenix_protocol,
+                api_key=self.config.phoenix_api_key or None,
+                verbose=self.config.phoenix_verbose,
+                enabled=self.config.phoenix_enabled,
+            )
+
     @property
     def preprocessor(self) -> QueryPreprocessorProtocol:
         if self._preprocessor is None:
@@ -67,51 +87,75 @@ class BackendRagPipeline:
         subq: SubqueryItem,
         candidates: list[ChromaCandidate],
         top_n: int,
+        parent_otel_ctx: Any = None,
     ) -> SubqueryRetrievalResult:
-        if not candidates:
-            return SubqueryRetrievalResult(
-                query_id=subq.id,
-                query_text=subq.query,
-                raw_hits_count=0,
-                reranked=[],
-            )
+        token = otel_context.attach(parent_otel_ctx) if parent_otel_ctx is not None else None
+        t0 = time.perf_counter()
+        try:
+            with start_oi_span(
+                "backend.rerank.subquery",
+                "RERANKER",
+                attributes={
+                    "rag.query_id": subq.id,
+                    "input.value": subq.query,
+                    "reranker.input_count": len(candidates),
+                    "reranker.top_n": top_n,
+                },
+            ) as span:
+                if not candidates:
+                    return SubqueryRetrievalResult(
+                        query_id=subq.id,
+                        query_text=subq.query,
+                        raw_hits_count=0,
+                        reranked=[],
+                    )
 
-        max_chars = self.config.rerank_max_passage_chars
-        passages = [c.document[:max_chars].strip() for c in candidates]
-        scores: list[float] | None = None
+                max_chars = self.config.rerank_max_passage_chars
+                passages = [c.document[:max_chars].strip() for c in candidates]
+                scores: list[float] | None = None
+                reranker_used = "vector_score_fallback"
 
-        for reranker in self.rerankers:
-            try:
-                candidate_scores = reranker.score(subq.query, passages)
-                if candidate_scores and len(candidate_scores) == len(candidates):
-                    scores = candidate_scores
-                    break
-            except Exception as exc:
-                logger.warning(
-                    "Reranker %s failed for subquery %s: %s",
-                    type(reranker).__name__,
-                    subq.id,
-                    exc,
+                for reranker in self.rerankers:
+                    try:
+                        candidate_scores = reranker.score(subq.query, passages)
+                        if candidate_scores and len(candidate_scores) == len(candidates):
+                            scores = candidate_scores
+                            reranker_used = getattr(reranker, "model_name", type(reranker).__name__)
+                            break
+                    except Exception as exc:
+                        logger.warning(
+                            "Reranker %s failed for subquery %s: %s",
+                            type(reranker).__name__,
+                            subq.id,
+                            exc,
+                        )
+
+                if scores is None:
+                    scores = [c.vector_score for c in candidates]
+
+                reranked = [
+                    RerankedCandidate(
+                        **cand.model_dump(),
+                        query_id=subq.id,
+                        rerank_score=round(float(sc), 6),
+                    )
+                    for cand, sc in zip(candidates, scores)
+                ]
+                reranked.sort(key=lambda r: (r.rerank_score, r.vector_score), reverse=True)
+                top_reranked = reranked[:top_n]
+                if span is not None:
+                    span.set_attribute("reranker.model_name", reranker_used)
+                    span.set_attribute("reranker.output_count", len(top_reranked))
+                    span.set_attribute("perf.duration_ms", round((time.perf_counter() - t0) * 1000.0, 2))
+                return SubqueryRetrievalResult(
+                    query_id=subq.id,
+                    query_text=subq.query,
+                    raw_hits_count=len(candidates),
+                    reranked=top_reranked,
                 )
-
-        if scores is None:
-            scores = [c.vector_score for c in candidates]
-
-        reranked = [
-            RerankedCandidate(
-                **cand.model_dump(),
-                query_id=subq.id,
-                rerank_score=round(float(sc), 6),
-            )
-            for cand, sc in zip(candidates, scores)
-        ]
-        reranked.sort(key=lambda r: (r.rerank_score, r.vector_score), reverse=True)
-        return SubqueryRetrievalResult(
-            query_id=subq.id,
-            query_text=subq.query,
-            raw_hits_count=len(candidates),
-            reranked=reranked[:top_n],
-        )
+        finally:
+            if token is not None:
+                otel_context.detach(token)
 
     def _synthesize_answer(self, original_query: str, chunks: list[MergedChunk]) -> str:
         api_key = self.config.effective_nim_key
@@ -166,93 +210,177 @@ class BackendRagPipeline:
 
     def run(self, request: RagQueryRequest) -> RagQueryResponse:
         t0 = time.perf_counter()
+        set_span_session_id(request.session_id)
 
-        # Stage 1: Query Preprocessing
-        t_qp = time.perf_counter()
-        preprocessed = self.preprocessor.preprocess(
-            query=request.query, session_id=request.session_id
-        )
-        qp_ms = (time.perf_counter() - t_qp) * 1000.0
-
-        decomposed = [
-            SubqueryItem(id=d.id, query=d.query)
-            for d in getattr(preprocessed, "decomposed_queries", [])
-            if getattr(d, "query", "").strip()
-        ]
-        if not decomposed:
-            decomposed = [SubqueryItem(id="q1", query=preprocessed.structured_query)]
-
-        # Stage 2: Parallel / Batched Embedding
-        t_emb = time.perf_counter()
-        embeddings = self.embedder.embed_queries([s.query for s in decomposed])
-        emb_ms = (time.perf_counter() - t_emb) * 1000.0
-
-        # Stage 3: Parallel ChromaDB Vector Search
-        t_db = time.perf_counter()
-        candidates_by_qid = self.retriever.search_parallel(
-            subqueries=decomposed,
-            embeddings=embeddings,
-            top_k=request.top_k or self.config.chroma_top_k,
-        )
-        db_ms = (time.perf_counter() - t_db) * 1000.0
-
-        # Stage 4: Parallel Per-Subquery Reranking
-        t_rr = time.perf_counter()
-        top_n = request.rerank_top_n or self.config.rerank_top_n
-        if len(decomposed) == 1:
-            subquery_results = [
-                self._rerank_subquery(
-                    decomposed[0],
-                    candidates_by_qid.get(decomposed[0].id, []),
-                    top_n,
+        with phoenix_session_context(request.session_id):
+            with start_oi_span(
+                "backend.rag_pipeline",
+                "CHAIN",
+                attributes={
+                    "session.id": request.session_id,
+                    "input.value": request.query,
+                    "rag.generate_answer": request.generate_answer,
+                },
+            ) as root_span:
+                # Stage 1: Query Preprocessing
+                t_qp = time.perf_counter()
+                preprocessed = self.preprocessor.preprocess(
+                    query=request.query, session_id=request.session_id
                 )
-            ]
-        else:
-            workers = min(self.config.max_workers, len(decomposed))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(
-                        self._rerank_subquery,
-                        subq,
-                        candidates_by_qid.get(subq.id, []),
-                        top_n,
-                    )
-                    for subq in decomposed
+                qp_ms = (time.perf_counter() - t_qp) * 1000.0
+
+                decomposed = [
+                    SubqueryItem(id=d.id, query=d.query)
+                    for d in getattr(preprocessed, "decomposed_queries", [])
+                    if getattr(d, "query", "").strip()
                 ]
-                subquery_results = [fut.result() for fut in futures]
-        rr_ms = (time.perf_counter() - t_rr) * 1000.0
+                if not decomposed:
+                    decomposed = [SubqueryItem(id="q1", query=preprocessed.structured_query)]
 
-        # Stage 5: Query Merging & Deduplication
-        t_merge = time.perf_counter()
-        merged_chunks = self.merger.merge(
-            subquery_results=subquery_results,
-            top_k=request.merged_top_k or self.config.merged_top_k,
-        )
-        merge_ms = (time.perf_counter() - t_merge) * 1000.0
+                # Stage 2: Parallel / Batched Embedding
+                t_emb = time.perf_counter()
+                with start_oi_span(
+                    "backend.embedding",
+                    "EMBEDDING",
+                    attributes={
+                        "embedding.model_name": "bge-m3-FP16.gguf",
+                        "embedding.query_count": len(decomposed),
+                        "embedding.mode": self.config.embed_mode,
+                    },
+                ) as emb_span:
+                    embeddings = self.embedder.embed_queries([s.query for s in decomposed])
+                    emb_ms = (time.perf_counter() - t_emb) * 1000.0
+                    if emb_span is not None:
+                        emb_span.set_attribute("perf.duration_ms", round(emb_ms, 2))
+                        if embeddings:
+                            emb_span.set_attribute("embedding.dim", len(embeddings[0]))
 
-        # Stage 6: Optional Grounded Answer Synthesis
-        answer = ""
-        llm_ms = 0.0
-        if request.generate_answer:
-            t_llm = time.perf_counter()
-            answer = self._synthesize_answer(preprocessed.original_query, merged_chunks)
-            llm_ms = (time.perf_counter() - t_llm) * 1000.0
+                # Stage 3: Parallel ChromaDB Vector Search
+                t_db = time.perf_counter()
+                top_k = request.top_k or self.config.chroma_top_k
+                with start_oi_span(
+                    "backend.chroma_search",
+                    "RETRIEVER",
+                    attributes={
+                        "retriever.collection": self.config.chroma_collection,
+                        "retriever.subquery_count": len(decomposed),
+                        "retriever.top_k": top_k,
+                    },
+                ) as db_span:
+                    candidates_by_qid = self.retriever.search_parallel(
+                        subqueries=decomposed,
+                        embeddings=embeddings,
+                        top_k=top_k,
+                    )
+                    db_ms = (time.perf_counter() - t_db) * 1000.0
+                    if db_span is not None:
+                        total_hits = sum(len(v) for v in candidates_by_qid.values())
+                        db_span.set_attribute("retriever.total_hits", total_hits)
+                        db_span.set_attribute("perf.duration_ms", round(db_ms, 2))
 
-        total_ms = (time.perf_counter() - t0) * 1000.0
-        return RagQueryResponse(
-            original_query=preprocessed.original_query,
-            structured_query=preprocessed.structured_query,
-            decomposed_queries=decomposed,
-            subquery_results=subquery_results,
-            merged_chunks=merged_chunks,
-            answer=answer,
-            timings_ms={
-                "query_preprocessing_ms": round(qp_ms, 2),
-                "embedding_ms": round(emb_ms, 2),
-                "chroma_search_ms": round(db_ms, 2),
-                "rerank_ms": round(rr_ms, 2),
-                "merge_ms": round(merge_ms, 2),
-                "llm_synthesis_ms": round(llm_ms, 2),
-                "total_ms": round(total_ms, 2),
-            },
-        )
+                # Stage 4: Parallel Per-Subquery Reranking
+                t_rr = time.perf_counter()
+                top_n = request.rerank_top_n or self.config.rerank_top_n
+                parent_ctx = otel_context.get_current()
+                with start_oi_span(
+                    "backend.rerank",
+                    "RERANKER",
+                    attributes={
+                        "reranker.subquery_count": len(decomposed),
+                        "reranker.top_n": top_n,
+                    },
+                ) as rr_span:
+                    if len(decomposed) == 1:
+                        subquery_results = [
+                            self._rerank_subquery(
+                                decomposed[0],
+                                candidates_by_qid.get(decomposed[0].id, []),
+                                top_n,
+                                parent_ctx,
+                            )
+                        ]
+                    else:
+                        workers = min(self.config.max_workers, len(decomposed))
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            futures = [
+                                pool.submit(
+                                    self._rerank_subquery,
+                                    subq,
+                                    candidates_by_qid.get(subq.id, []),
+                                    top_n,
+                                    parent_ctx,
+                                )
+                                for subq in decomposed
+                            ]
+                            subquery_results = [fut.result() for fut in futures]
+                    rr_ms = (time.perf_counter() - t_rr) * 1000.0
+                    if rr_span is not None:
+                        rr_span.set_attribute("perf.duration_ms", round(rr_ms, 2))
+
+                # Stage 5: Query Merging & Deduplication
+                t_merge = time.perf_counter()
+                merged_top_k = request.merged_top_k or self.config.merged_top_k
+                with start_oi_span(
+                    "backend.query_merge",
+                    "CHAIN",
+                    attributes={
+                        "merge.subquery_count": len(subquery_results),
+                        "merge.target_top_k": merged_top_k,
+                    },
+                ) as merge_span:
+                    merged_chunks = self.merger.merge(
+                        subquery_results=subquery_results,
+                        top_k=merged_top_k,
+                    )
+                    merge_ms = (time.perf_counter() - t_merge) * 1000.0
+                    if merge_span is not None:
+                        merge_span.set_attribute("merge.output_chunks", len(merged_chunks))
+                        merge_span.set_attribute("perf.duration_ms", round(merge_ms, 2))
+
+                # Stage 6: Optional Grounded Answer Synthesis
+                answer = ""
+                llm_ms = 0.0
+                if request.generate_answer:
+                    t_llm = time.perf_counter()
+                    with start_oi_span(
+                        "backend.llm_synthesis",
+                        "LLM",
+                        attributes={
+                            "llm.model_name": self.config.nim_model,
+                            "llm.context_chunks": len(merged_chunks),
+                            "input.value": preprocessed.original_query,
+                        },
+                    ) as llm_span:
+                        answer = self._synthesize_answer(preprocessed.original_query, merged_chunks)
+                        llm_ms = (time.perf_counter() - t_llm) * 1000.0
+                        if llm_span is not None:
+                            llm_span.set_attribute("output.value", answer[:2000])
+                            llm_span.set_attribute("perf.duration_ms", round(llm_ms, 2))
+
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                timings = {
+                    "query_preprocessing_ms": round(qp_ms, 2),
+                    "embedding_ms": round(emb_ms, 2),
+                    "chroma_search_ms": round(db_ms, 2),
+                    "rerank_ms": round(rr_ms, 2),
+                    "merge_ms": round(merge_ms, 2),
+                    "llm_synthesis_ms": round(llm_ms, 2),
+                    "total_ms": round(total_ms, 2),
+                }
+                if root_span is not None:
+                    root_span.set_attribute("rag.subquery_count", len(decomposed))
+                    root_span.set_attribute("rag.merged_chunks_count", len(merged_chunks))
+                    for k, v in timings.items():
+                        root_span.set_attribute(f"perf.{k}", v)
+                    if answer:
+                        root_span.set_attribute("output.value", answer[:2000])
+
+                return RagQueryResponse(
+                    original_query=preprocessed.original_query,
+                    structured_query=preprocessed.structured_query,
+                    decomposed_queries=decomposed,
+                    subquery_results=subquery_results,
+                    merged_chunks=merged_chunks,
+                    answer=answer,
+                    timings_ms=timings,
+                )

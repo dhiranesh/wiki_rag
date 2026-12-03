@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Protocol
 
 import requests
+from opentelemetry import context as otel_context
 
 from .config import BackendConfig, WORKSPACE_ROOT
 from .models import ChromaCandidate, SubqueryItem
+from .tracing import start_oi_span
 
 YUKTA_ROOT = WORKSPACE_ROOT / "yukta"
 for _p in (WORKSPACE_ROOT, YUKTA_ROOT):
@@ -225,15 +228,42 @@ class ChromaRetriever:
             if self.config.chroma_mode == "http"
             else self._search_one_inprocess
         )
+        parent_ctx = otel_context.get_current()
+
+        def _traced_search(subq: SubqueryItem, emb: list[float]) -> tuple[str, list[ChromaCandidate]]:
+            token = otel_context.attach(parent_ctx)
+            t0 = time.perf_counter()
+            try:
+                with start_oi_span(
+                    "backend.chroma_search.subquery",
+                    "RETRIEVER",
+                    attributes={
+                        "rag.query_id": subq.id,
+                        "input.value": subq.query,
+                        "retriever.top_k": top_k,
+                        "retriever.collection": self.config.chroma_collection,
+                    },
+                ) as span:
+                    qid, hits = fn(subq.id, emb, top_k)
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    if span is not None:
+                        span.set_attribute("retriever.hits_count", len(hits))
+                        span.set_attribute("perf.duration_ms", elapsed_ms)
+                        if hits:
+                            span.set_attribute("retriever.top_vector_score", hits[0].vector_score)
+                    return qid, hits
+            finally:
+                otel_context.detach(token)
+
         if len(subqueries) == 1:
-            qid, hits = fn(subqueries[0].id, embeddings[0], top_k)
+            qid, hits = _traced_search(subqueries[0], embeddings[0])
             return {qid: hits}
 
         workers = min(self.config.max_workers, len(subqueries))
         results: dict[str, list[ChromaCandidate]] = {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                pool.submit(fn, subq.id, emb, top_k)
+                pool.submit(_traced_search, subq, emb)
                 for subq, emb in zip(subqueries, embeddings)
             ]
             for fut in futures:

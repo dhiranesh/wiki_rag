@@ -156,3 +156,57 @@ def test_backend_fastapi_endpoints_and_auth() -> None:
     )
     assert reset.status_code == 200
     assert pipeline.preprocessor.state_manager.reset_calls == ["s1"]
+
+
+def test_phoenix_rag_eval_span_hierarchy_and_perf(monkeypatch) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from openinference.instrumentation import OITracer, TraceConfig
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    oi_tracer = OITracer(provider.get_tracer("test_rag_eval"), config=TraceConfig())
+
+    import src.tracing as backend_tracing
+    import src.connectors as backend_connectors
+    import src.pipeline as backend_pipeline
+
+    monkeypatch.setattr(backend_tracing, "is_tracing_active", lambda: True)
+    monkeypatch.setattr(backend_tracing, "get_phoenix_tracer", lambda _name="": oi_tracer)
+
+    cfg = BackendConfig(
+        chroma_mode="inprocess",
+        rerank_top_n=2,
+        merged_top_k=5,
+        phoenix_enabled=False,
+    )
+    fake_col = _FakeChromaCollection()
+    pipeline = BackendRagPipeline(
+        config=cfg,
+        preprocessor=_StubPreprocessor(),
+        embedder=_StubEmbedder(),
+        retriever=ChromaRetriever(cfg, collection=fake_col),
+        rerankers=[_StubReranker(fail=False)],
+    )
+    resp = pipeline.run(RagQueryRequest(query="Explain neural networks", session_id="phoenix-s1"))
+    assert len(resp.merged_chunks) == 3
+
+    spans = exporter.get_finished_spans()
+    names = [s.name for s in spans]
+    assert "backend.rag_pipeline" in names
+    assert "backend.embedding" in names
+    assert "backend.chroma_search" in names
+    assert names.count("backend.chroma_search.subquery") == 2
+    assert "backend.rerank" in names
+    assert names.count("backend.rerank.subquery") == 2
+    assert "backend.query_merge" in names
+
+    root = next(s for s in spans if s.name == "backend.rag_pipeline")
+    assert root.attributes.get("session.id") == "phoenix-s1"
+    assert "perf.total_ms" in root.attributes
+    assert "perf.chroma_search_ms" in root.attributes
+    assert "perf.rerank_ms" in root.attributes
+    # Verify all child spans share the same trace_id
+    assert all(s.context.trace_id == root.context.trace_id for s in spans)

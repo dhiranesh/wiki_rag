@@ -73,6 +73,15 @@ class BackendConfig(BaseSettings):
     nim_max_tokens: int = 1024
     nim_timeout: int = 60
 
+    # Arize Phoenix Observability (Rag_eval)
+    phoenix_enabled: bool = True
+    phoenix_project_name: str = "Rag_eval"
+    phoenix_collector_endpoint: str | None = None
+    phoenix_protocol: Literal["http/protobuf", "grpc"] | None = None
+    phoenix_batch: bool = False
+    phoenix_api_key: str = Field(default="", repr=False)
+    phoenix_verbose: bool = False
+
     @property
     def effective_nim_key(self) -> str:
         return (
