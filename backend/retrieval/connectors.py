@@ -55,14 +55,23 @@ def build_default_preprocessor(
     openrouter_model: str = "~recursive/flint-latest:free",
     nim_timeout: int = 30,
     phoenix_enabled: bool = False,
+    config: BackendConfig | None = None,
 ) -> QueryPreprocessorProtocol:
     """Instantiate QueryPreprocessor with NIM primary and optional OpenRouter fallback."""
     from services.query_preprocessing.src.config import QueryPreprocessorSettings
     from services.query_preprocessing.src.pipeline import QueryPreprocessor
+    from services.query_preprocessing.src.state import LastAnswerStateManager
     from services.query_preprocessing.src.yukta_client import YuktaQueryAgent
     from yukta.core.Clients import RemoteEndpointClient
 
-    qp_settings = QueryPreprocessorSettings(nim_stream=False, phoenix_enabled=phoenix_enabled)
+    settings = {"nim_stream": False, "phoenix_enabled": phoenix_enabled}
+    if config is not None:
+        settings.update(config.model_dump(include={
+            "local_llm_base_url", "local_llm_model", "local_llm_api_key", "local_llm_timeout",
+        }))
+    qp_settings = QueryPreprocessorSettings(**settings)
+    if qp_settings.local_llm_enabled:
+        return QueryPreprocessor(settings=qp_settings, state_manager=LastAnswerStateManager())
     extra: dict[str, Any] = {}
     if disable_thinking:
         extra["chat_template_kwargs"] = {"enable_thinking": False}
@@ -82,6 +91,7 @@ def build_default_preprocessor(
     )
     primary_qp = QueryPreprocessor(
         settings=qp_settings,
+        state_manager=LastAnswerStateManager(),
         yukta_agent=YuktaQueryAgent(settings=qp_settings, llm_client=primary_client),
     )
 
@@ -148,6 +158,11 @@ class QwenEmbedderAdapter:
             self.preload()
             return [self._engine.embed(q) for q in queries]
 
+    def embed_image(self, image) -> list[float]:
+        with self._lock:
+            self.preload()
+            return self._engine.embed_image(image)
+
 
 class PgvectorRetriever:
     """Query the existing indexed corpus; each concurrent query gets its own connection."""
@@ -184,7 +199,8 @@ class PgvectorRetriever:
             rows = conn.execute("""
                 SELECT r.*, d.doc_name, d.source_file, c.chunk_type, c.parent_id,
                        c.payload->'page_number' AS page_numbers,
-                       c.payload->>'section_title' AS section_title
+                       c.payload->>'section_title' AS section_title,
+                       c.payload->'Image id' AS source_image_ids
                 FROM rag_hybrid_search(%s,%s::vector,%s,%s) r
                 JOIN rag_documents d USING(doc_id)
                 JOIN rag_chunks c USING(doc_id,chunk_id)
@@ -194,6 +210,8 @@ class PgvectorRetriever:
         for row in rows:
             meta = {k: row[k] for k in ("doc_id", "chunk_id", "segment_index", "doc_name",
                     "source_file", "chunk_type", "parent_id", "page_numbers", "section_title")}
+            if row.get("source_image_ids"):
+                meta["source_image_ids"] = row["source_image_ids"]
             try:
                 idx = int(row["chunk_id"])
             except ValueError:
@@ -298,7 +316,7 @@ def build_reranker_chain(config: BackendConfig) -> list[RerankerProtocol]:
         from .reranker import TextCrossEncoderReranker
         return [TextCrossEncoderReranker(config)]
 
-    if mode in ("nim", "auto") and nim_key:
+    if mode in ("nim", "auto") and nim_key and not config.local_llm_enabled:
         chain.append(
             HttpNimReranker(
                 endpoint_url=config.nim_rerank_url,

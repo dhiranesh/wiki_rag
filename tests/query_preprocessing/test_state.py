@@ -10,7 +10,7 @@ MODULE_ROOT = Path(__file__).resolve().parents[2] / "services/query_preprocessin
 if str(MODULE_ROOT) not in sys.path:
     sys.path.insert(0, str(MODULE_ROOT))
 
-from services.query_preprocessing.src.state import ConversationStateManager  # noqa: E402
+from services.query_preprocessing.src.state import ConversationStateManager, LastAnswerStateManager  # noqa: E402
 
 
 def test_state_tracks_bounded_entities_and_persists(tmp_path: Path):
@@ -49,3 +49,19 @@ def test_state_tracks_bounded_entities_and_persists(tmp_path: Path):
     compact = json.loads(reloaded.format_compact_context("s1"))
     assert compact["recent_entities"] == state.recent_entities
     assert compact["resolved_references"]["it"] == "NVIDIA H100"
+
+
+def test_completed_turn_replaces_previous_answer_and_new_session_is_empty():
+    state = LastAnswerStateManager()
+    state.record_answer("a", "First question", "First answer")
+    state.update_state("a", "Latest incomplete question", "Rewritten question")
+    assert json.loads(state.format_compact_context("a")) == {
+        "previous_question": "First question", "previous_answer": "First answer",
+    }
+    state.record_answer("a", "Second question", "Second answer")
+    assert json.loads(state.format_compact_context("a")) == {
+        "previous_question": "Second question", "previous_answer": "Second answer",
+    }
+    assert json.loads(state.format_compact_context("b")) == {}
+    state.reset_session("a")
+    assert not state.has_answer("a")

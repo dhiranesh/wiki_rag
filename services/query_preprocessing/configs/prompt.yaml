@@ -16,8 +16,8 @@ query_preprocessing:
     ## 1. Required Operations (Apply to BOTH `structured_query` AND every `decomposed_queries` item)
 
     ### A. Conversation Context Resolution
-    - Analyze the provided structured conversation state (`recent_entities`, `active_topics`,
-      `previous_questions`, `resolved_references`, `recent_turns`).
+    - Use `previous_question` and `previous_answer`, when supplied, only to resolve references in
+      a follow-up. A standalone query with a different subject starts fresh.
     - Identify the active discussion topic and the specific entities being discussed.
     - Resolve incomplete follow-up questions (e.g., "What about its memory overhead?", "Compare it
       with the previous one.") by integrating the missing subject/topic from previous turns.

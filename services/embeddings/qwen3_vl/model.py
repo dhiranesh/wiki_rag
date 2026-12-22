@@ -9,6 +9,8 @@ class QwenTextEmbedder:
         from transformers import AutoTokenizer, Qwen3VLModel
         self.torch = torch
         self.device = device
+        self.model_dir = model_dir
+        self._image_processor = None
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA was requested but is unavailable")
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -46,4 +48,33 @@ class QwenTextEmbedder:
             )[0].cpu().tolist()
         if len(vector) != self.dimension:
             raise ValueError(f"Expected {self.dimension} dimensions, got {len(vector)}")
+        return vector
+
+    def embed_image(self, image):
+        """Image-only last-token embedding, sharing the text model weights."""
+        from PIL import ImageOps
+        from transformers import Qwen3VLProcessor
+        if self._image_processor is None:
+            self._image_processor = Qwen3VLProcessor.from_pretrained(
+                str(self.model_dir), local_files_only=True
+            )
+        processor = self._image_processor
+        image = ImageOps.exif_transpose(image).convert("RGB")
+        conversation = [
+            {"role": "system", "content": [{"type": "text", "text": "Represent the user's input."}]},
+            {"role": "user", "content": [{"type": "image", "image": image}]},
+        ]
+        prompt = processor.apply_chat_template(conversation, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[prompt], images=[image], return_tensors="pt",
+                           images_kwargs={"size": {"shortest_edge": 4096, "longest_edge": 262144}})
+        if "pixel_values" not in inputs or "image_grid_thw" not in inputs:
+            raise RuntimeError("Qwen processor did not produce image inputs")
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        with self.torch.inference_mode():
+            output = self.model(**inputs, use_cache=False, return_dict=True)
+            vector = self.torch.nn.functional.normalize(
+                output.last_hidden_state[:, -1, :].float(), dim=-1
+            )[0].cpu().tolist()
+        from backend.ingestion.images.store import vector_literal
+        vector_literal(vector)
         return vector

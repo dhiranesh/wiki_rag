@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from pathlib import Path
+from threading import RLock
 
 from .models import ConversationState, ConversationTurn
 from .tracing import trace_chain
@@ -111,3 +113,45 @@ class ConversationStateManager:
         self._sessions = {
             sid: ConversationState.model_validate(data) for sid, data in raw.items()
         }
+
+
+class LastAnswerStateManager(ConversationStateManager):
+    """Expose one completed question and answer to a fresh preprocessing call."""
+
+    def __init__(self, max_sessions: int = 256) -> None:
+        super().__init__()
+        self._answers: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._lock = RLock()
+        self._max_sessions = max_sessions
+
+    def record_answer(self, session_id: str, question: str, answer: str) -> None:
+        with self._lock:
+            self._answers[session_id] = (question, answer)
+            self._answers.move_to_end(session_id)
+            if len(self._answers) > self._max_sessions:
+                self._answers.popitem(last=False)
+
+    def has_answer(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._answers
+
+    def reset_session(self, session_id: str = "default") -> None:
+        with self._lock:
+            self._answers.pop(session_id, None)
+
+    @trace_chain(name="ConversationStateManager.format_compact_context")
+    def format_compact_context(self, session_id: str = "default") -> str:
+        with self._lock:
+            previous = self._answers.get(session_id)
+            if previous is None:
+                return "{}"
+            self._answers.move_to_end(session_id)
+            return json.dumps(
+                {"previous_question": previous[0], "previous_answer": previous[1]},
+                ensure_ascii=False,
+            )
+
+    def update_state(self, session_id: str, original_query: str, resolved_query: str,
+                     entities=None, topics=None, resolved_references=None) -> ConversationState:
+        # Preprocessing alone does not complete a turn.
+        return ConversationState(session_id=session_id)

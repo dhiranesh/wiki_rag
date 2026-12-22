@@ -1,4 +1,4 @@
-"""Yukta framework wrapper for calling NVIDIA NIM (z-ai/glm-5.3-flash) via RemoteEndpointClient & Agent."""
+"""Query preprocessing with a Yukta agent and an OpenAI-compatible model."""
 
 from __future__ import annotations
 
@@ -30,6 +30,10 @@ class YuktaQueryAgent:
         self.settings = settings or get_settings()
         self.templates = prompt_templates or load_prompt_templates(self.settings.prompt_yaml_path)
 
+        if llm_client is None and self.settings.local_llm_enabled:
+            llm_client = self.settings.local_yukta_client(
+                temperature=self.settings.nim_temperature, max_tokens=self.settings.nim_max_tokens
+            )
         if llm_client is None:
             if not self.settings.api_key_configured:
                 raise RuntimeError(
@@ -56,7 +60,7 @@ class YuktaQueryAgent:
 
         self.agent_config = AgentConfig(
             temperature=self.settings.nim_temperature,
-            timeout=self.settings.nim_timeout,
+            timeout=self.settings.local_llm_timeout if self.settings.local_llm_enabled else self.settings.nim_timeout,
             enable_logging=False,
             enable_memory_logging=False,
             auto_save_chat=False,

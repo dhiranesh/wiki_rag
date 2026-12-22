@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,6 +25,7 @@ for p in (WORKSPACE_ROOT, YUKTA_ROOT):
 from services.query_preprocessing.src.config import QueryPreprocessorSettings  # noqa: E402
 from services.query_preprocessing.src.models import PreprocessedQuery  # noqa: E402
 from services.query_preprocessing.src.pipeline import QueryPreprocessor, preprocess_query  # noqa: E402
+from services.query_preprocessing.src.state import LastAnswerStateManager  # noqa: E402
 from services.query_preprocessing.src.tracing import (  # noqa: E402
     init_phoenix_tracing,
     phoenix_session_context,
@@ -38,7 +40,7 @@ from .config import EndpointSettings, get_endpoint_settings  # noqa: E402
 
 class PreprocessRequest(BaseModel):
     query: str = Field(min_length=1, max_length=10000)
-    session_id: str = Field(default="default", min_length=1, max_length=128)
+    session_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=128)
 
 
 class ResetSessionRequest(BaseModel):
@@ -69,7 +71,7 @@ def _build_default_preprocessor(ep_settings: EndpointSettings) -> QueryPreproces
         phoenix_api_key=ep_settings.phoenix_api_key,
         phoenix_verbose=ep_settings.phoenix_verbose,
     )
-    if ep_settings.nim_model_override.strip():
+    if not qp_settings.local_llm_enabled and ep_settings.nim_model_override.strip():
         qp_settings = qp_settings.model_copy(update={
             "nim_model": ep_settings.nim_model_override.strip(),
             "nim_timeout": ep_settings.nim_timeout_override or qp_settings.nim_timeout,
@@ -93,7 +95,7 @@ def _build_default_preprocessor(ep_settings: EndpointSettings) -> QueryPreproces
             settings=qp_settings,
             yukta_agent=YuktaQueryAgent(settings=qp_settings, llm_client=client),
         )
-    return QueryPreprocessor(settings=qp_settings)
+    return QueryPreprocessor(settings=qp_settings, state_manager=LastAnswerStateManager())
 
 
 def create_app(
@@ -148,7 +150,10 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        active_model = cfg.nim_model_override.strip() or engine.settings.nim_model
+        active_model = (
+            engine.settings.local_llm_model if engine.settings.local_llm_enabled
+            else cfg.nim_model_override.strip() or engine.settings.nim_model
+        )
         return {
             "status": "ok",
             "model": active_model,

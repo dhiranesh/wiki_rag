@@ -27,7 +27,7 @@ ingestion = [
   "pypdfium2>=4.30,<6",
   "filelock>=3.13,<4",
 ]
-retrieval = ["torch>=2.5", "transformers>=4.57", "accelerate>=1.0"]
+retrieval = ["torch>=2.5", "transformers>=4.57", "accelerate>=1.0", "Pillow>=10,<13"]
 pgvector = ["psycopg[binary]>=3.3", "beautifulsoup4>=4.12,<5", "torch>=2.5", "transformers>=4.57", "accelerate>=1.0"]
 embedding = ["torch>=2.5", "transformers>=4.45", "gguf>=0.10"]
 reranking = ["torch>=2.5", "transformers>=4.45", "accelerate>=1.0"]

@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
+from packages.shared.local_llm import LocalLLMSettings
 
 BACKEND_ROOT = Path(__file__).resolve().parent
 WORKSPACE_ROOT = BACKEND_ROOT.parent
@@ -16,7 +17,7 @@ LOCAL_ENV_FILE = BACKEND_ROOT / ".env"
 QP_ENV_FILE = WORKSPACE_ROOT / "services" / "query_preprocessing" / ".env"
 
 
-class BackendConfig(BaseSettings):
+class BackendConfig(LocalLLMSettings):
     """Unified settings loaded from backend/.env with fallback to services/query_preprocessing/.env."""
 
     model_config = SettingsConfigDict(

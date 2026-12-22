@@ -64,7 +64,7 @@ def run_evaluation(
 ) -> dict[str, Any]:
     cfg = get_backend_config()
     api_key = cfg.effective_nim_key
-    if not api_key:
+    if not cfg.local_llm_enabled and not (api_key or cfg.openrouter_api_key.strip()):
         raise RuntimeError(
             "NVIDIA NIM API key is missing. Set NIM_API_KEY in services/query_preprocessing/.env or backend/.env."
         )
@@ -111,7 +111,11 @@ def run_evaluation(
 
     load_dotenv(BACKEND_ROOT / ".env", override=False)
     openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if openrouter_key:
+    if cfg.local_llm_enabled:
+        judge_api_key = cfg.local_llm_api_key or "local"
+        judge_base_url = cfg.local_llm_base_url.strip().rstrip("/")
+        judge_model = cfg.local_llm_model
+    elif openrouter_key:
         judge_api_key = openrouter_key
         judge_base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
         judge_model = os.getenv("OPENROUTER_MODEL", "~recursive/flint-latest:free").strip()
@@ -128,7 +132,7 @@ def run_evaluation(
             base_url=judge_base_url,
             temperature=0.0,
             max_tokens=4096,
-            timeout=cfg.nim_timeout,
+            timeout=cfg.local_llm_timeout if cfg.local_llm_enabled else cfg.nim_timeout,
         )
     )
     ragas_embeddings = QwenRagasEmbeddings(pipeline.embedder)  # type: ignore[arg-type]

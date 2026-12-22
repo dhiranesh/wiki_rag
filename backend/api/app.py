@@ -12,12 +12,13 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import BackendConfig, get_backend_config
 from backend.models import RagQueryRequest, RagQueryResponse, ResetSessionRequest
 from backend.retrieval.pipeline import BackendRagPipeline
+from backend.retrieval.image_search import ImageRetriever, ImageInputError, ImageIndexUnavailable
 from backend.tracing import is_tracing_active, shutdown_phoenix_tracing
 
 
@@ -35,9 +36,10 @@ class OpenAIChatCompletionRequest(BaseModel):
     user: str | None = None
 
 
-def _extract_user_query(messages: list[ChatMessageInput]) -> str:
+def _extract_user_input(messages: list[ChatMessageInput]) -> tuple[str, str | None]:
     for msg in reversed(messages):
         if msg.role == "user":
+            image = None
             if isinstance(msg.content, str):
                 text = msg.content.strip()
             elif isinstance(msg.content, list):
@@ -46,10 +48,19 @@ def _extract_user_query(messages: list[ChatMessageInput]) -> str:
                     for part in msg.content
                     if isinstance(part, dict)
                 ).strip()
+                images = [part.get("image_url", {}).get("url") for part in msg.content
+                          if isinstance(part, dict) and part.get("type") == "image_url"
+                          and isinstance(part.get("image_url"), dict)]
+                if len(images) > 1:
+                    raise HTTPException(status_code=400, detail="Provide at most one image")
+                if images:
+                    image = images[0]
+                    if not isinstance(image, str) or not image.startswith("data:image/"):
+                        raise HTTPException(status_code=400, detail="Only inline base64 images are supported")
             else:
                 text = str(msg.content).strip()
-            if text:
-                return text
+            if text or image:
+                return text, image
     raise HTTPException(status_code=400, detail="No non-empty user message found in messages.")
 
 
@@ -115,6 +126,10 @@ def create_app(
             counts = rag_pipeline.retriever.counts()
         except Exception:
             pass
+        try:
+            image_counts = ImageRetriever(cfg).counts()
+        except Exception:
+            image_counts = None
 
         return {
             "status": "ok" if counts is not None else "degraded",
@@ -122,6 +137,7 @@ def create_app(
             "retrieval": "hnsw+bm25+rrf",
             "dense_records": counts["dense"] if counts else None,
             "sparse_records": counts["sparse"] if counts else None,
+            "image_index": image_counts,
             "embedding_model": "Qwen3-VL-Embedding-2B",
             "embedding_device": cfg.embedding_device,
             "query_preprocessing": "integrated",
@@ -142,7 +158,19 @@ def create_app(
         dependencies=[Depends(_verify_api_key)],
     )
     def query_rag(request: RagQueryRequest) -> RagQueryResponse:
-        return rag_pipeline.run(request)
+        try:
+            return rag_pipeline.run(request)
+        except ImageInputError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ImageIndexUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/images/{image_id}", response_class=Response, dependencies=[Depends(_verify_api_key)])
+    def get_image(image_id: str) -> Response:
+        crop = ImageRetriever(cfg).original_crop(image_id)
+        if crop is None:
+            raise HTTPException(status_code=404, detail="Image not found")
+        return Response(crop, media_type="image/png", headers={"Cache-Control": "private, no-store"})
 
     @app.post(
         "/reset-session",
@@ -184,11 +212,12 @@ def create_app(
                     detail="Invalid or missing API key.",
                 )
 
-        query_text = _extract_user_query(request.messages)
-        session_id = (request.user or "phoenix-chat").strip() or "phoenix-chat"
-        rag_resp = rag_pipeline.run(
+        query_text, image = _extract_user_input(request.messages)
+        session_id = (request.user or "").strip() or uuid.uuid4().hex
+        rag_resp = query_rag(
             RagQueryRequest(
                 query=query_text,
+                image_base64=image,
                 session_id=session_id,
                 generate_answer=True,
             )

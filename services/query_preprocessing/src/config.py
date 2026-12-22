@@ -8,7 +8,8 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict, YamlConfigSettingsSource
+from pydantic_settings import SettingsConfigDict, YamlConfigSettingsSource
+from packages.shared.local_llm import LocalLLMSettings
 
 MODULE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_FILE = MODULE_ROOT / ".env"
@@ -17,7 +18,7 @@ DEFAULT_TERMINOLOGY_YAML = MODULE_ROOT / "configs" / "terminology.yaml"
 DEFAULT_MODEL_YAML = MODULE_ROOT / "configs" / "model.yaml"
 
 
-class QueryPreprocessorSettings(BaseSettings):
+class QueryPreprocessorSettings(LocalLLMSettings):
     """Settings loaded from services/query_preprocessing/.env."""
 
     model_config = SettingsConfigDict(
