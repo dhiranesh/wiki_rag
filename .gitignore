@@ -36,3 +36,18 @@ yukta/
 # Generated Evaluation & Temp Outputs
 backend/ragas_eval_results.json
 *.log
+
+# Local independent repositories and runtime data
+/packages/yukta/
+/models/nemotron_embed_vl/
+/evaluation/natural-questions/
+/evaluation/ragas_eval_results.json
+/storage/**
+!/storage/*/
+!/storage/*/.gitkeep
+/llama-nemotron-embed-vl-1b-v2/
+
+/models/qwen3_vl_embedding_2b/
+/models/bge_reranker_v2_m3/
+
+/pgvector/

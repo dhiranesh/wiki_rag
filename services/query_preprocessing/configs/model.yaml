@@ -1,0 +1,12 @@
+# Shared non-secret defaults. Environment variables and .env override these.
+nim_model: z-ai/glm-5.3-flash
+nim_base_url: https://integrate.api.nvidia.com
+nim_endpoint: /v1/chat/completions
+nim_temperature: 0.1
+nim_top_p: 1.0
+nim_max_tokens: 2048
+nim_frequency_penalty: 0.0
+nim_presence_penalty: 0.0
+nim_seed: 0
+nim_stream: false
+nim_timeout: 45

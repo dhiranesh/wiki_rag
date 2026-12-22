@@ -1,0 +1,6 @@
+chandra-ocr==0.3.0
+beautifulsoup4>=4.12,<5
+Pillow>=10,<13
+pypdfium2>=4.30,<6
+filelock>=3.13,<4
+
