@@ -70,6 +70,13 @@ To run the RAG HTTP API, use `python -m backend.api.run_server --serve --port 80
 figures and, when tracing is on, the Phoenix trace ID. Fetch original crops
 from the `answer_images[].url` paths on the RAG API with the same API key.
 
+`POST /v1/chat/completions` adds a top-level `rag` object containing
+`citation_map`, `answer_images`, `trace_id`, and `answer_mode`. With streaming
+enabled, the final completion chunk carries this object. The answer mode
+`invalid_citations` means the model referenced IDs outside the evidence
+returned for that request. A valid ID identifies a source and does not
+independently certify the claim.
+
 ## Trace a subsequent run with Phoenix
 
 Start the Phoenix server in its own terminal with `uvx arize-phoenix serve`.

@@ -55,6 +55,7 @@ def load_source(source):
         rel = json.loads(relation.read_text(encoding="utf-8-sig"))
         doc_id = str(rel["doc_id"])
         docs.append((doc_id, rel["doc_name"], file.name, rel))
+        before = len(chunks)
         for line in file.read_text(encoding="utf-8-sig").splitlines():
             if not line.strip():
                 continue
@@ -67,6 +68,8 @@ def load_source(source):
             parent = node.get("parent_id")
             chunks.append((key[0], key[1], row["chunk_type"],
                            None if parent is None else str(parent), digest(row), row))
+        if len(chunks) == before:
+            raise ValueError(f"Empty document snapshot: {file.name}")
     if not chunks:
         raise ValueError("No hierarchical JSONL records found")
     return docs, chunks
@@ -140,6 +143,41 @@ def resume_from_sparse(args):
                 print(f"Committed {i}/{len(pending)} pending embeddings", flush=True)
         print("Dense resume complete", flush=True)
 
+def reconcile_removed_chunks(conn, docs, chunks):
+    """Remove stale chunks only for documents included in this input snapshot."""
+    doc_ids = [doc[0] for doc in docs]
+    conn.execute("""
+        CREATE TEMP TABLE removed_rag_chunks ON COMMIT DROP AS
+        SELECT c.doc_id, c.chunk_id
+        FROM public.rag_chunks c
+        WHERE c.doc_id = ANY(%s::text[])
+          AND NOT EXISTS (
+            SELECT 1 FROM jsonb_to_recordset(%s::jsonb) AS s(doc_id text, chunk_id text)
+            WHERE (s.doc_id, s.chunk_id) = (c.doc_id, c.chunk_id)
+          )
+    """, (doc_ids, Jsonb([{"doc_id": row[0], "chunk_id": row[1]} for row in chunks])))
+    conn.execute("""
+        DELETE FROM public.rag_embeddings e USING removed_rag_chunks r
+        WHERE (e.doc_id, e.chunk_id) = (r.doc_id, r.chunk_id)
+    """)
+    if conn.execute("SELECT to_regclass('public.rag_sparse_segments')").fetchone()[0]:
+        conn.execute("""
+            DELETE FROM public.rag_sparse_segments s USING removed_rag_chunks r
+            WHERE (s.doc_id, s.chunk_id) = (r.doc_id, r.chunk_id)
+        """)
+    conn.execute("""
+        DELETE FROM public.rag_chunks c USING removed_rag_chunks r
+        WHERE (c.doc_id, c.chunk_id) = (r.doc_id, r.chunk_id)
+    """)
+    if conn.execute("SELECT to_regclass('public.rag_image_chunk_map')").fetchone()[0]:
+        conn.execute("""
+            DELETE FROM public.rag_image_chunk_map m USING public.rag_chunks c
+            WHERE (m.doc_id, m.chunk_id) = (c.doc_id, c.chunk_id)
+              AND c.doc_id = ANY(%s::text[])
+              AND NOT (coalesce(c.payload->'Image id', '[]'::jsonb) ? m.image_id)
+        """, (doc_ids,))
+
+
 def ingest(args):
     docs, chunks = load_source(args.source)
     print(f"Validated {len(docs)} documents, {len(chunks)} chunks", flush=True)
@@ -154,6 +192,7 @@ def ingest(args):
                 ON CONFLICT(doc_id,chunk_id) DO UPDATE SET chunk_type=EXCLUDED.chunk_type,
                 parent_id=EXCLUDED.parent_id, source_hash=EXCLUDED.source_hash, payload=EXCLUDED.payload""",
                 [(a,b,c,d,e,Jsonb(f)) for a,b,c,d,e,f in chunks])
+        reconcile_removed_chunks(conn, docs, chunks)
         conn.commit()
         print(f"Stored {len(chunks)} original chunk records and hierarchy", flush=True)
         if args.metadata_only:

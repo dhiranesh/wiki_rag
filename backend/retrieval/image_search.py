@@ -3,6 +3,7 @@ import base64
 import binascii
 import io
 import json
+import re
 from .connectors import PgvectorRetriever
 from backend.ingestion.images.store import IMAGE_PROFILE, vector_literal
 from backend.models import RetrievalCandidate
@@ -61,7 +62,7 @@ class ImageRetriever:
                  WHERE indexrelid=to_regclass('rag_image_hnsw')),false) AS index_ready""",
                (IMAGE_PROFILE,)).fetchone())
 
-    def for_chunks(self, chunks, limit: int) -> list[dict]:
+    def for_chunks(self, chunks, limit: int, *, question: str = "") -> list[dict]:
         requested = [
             {"doc_id": chunk.doc_id, "chunk_id": chunk.metadata["chunk_id"],
              "citation_id": index, "passage": chunk.document}
@@ -74,10 +75,18 @@ class ImageRetriever:
             row = conn.execute("SELECT to_regclass('public.rag_image_chunk_map') AS name").fetchone()
             if not row["name"]:
                 return []
+            references = [m.group(0).lower() for m in re.finditer(
+                r"\b(?:chart|figure|fig\.?|table)\s+[a-z0-9]+(?:[.-][a-z0-9]+)+\b",
+                question, re.IGNORECASE,
+            )]
             return conn.execute("""
                 WITH requested AS (
                     SELECT * FROM jsonb_to_recordset(%s::jsonb)
                     AS r(doc_id text, chunk_id text, citation_id int, passage text)
+                ), search AS (
+                    SELECT %s::text[] AS refs,
+                           to_tsquery('english', coalesce(string_agg(quote_literal(term), ' | '), '')) AS query
+                    FROM unnest(tsvector_to_array(to_tsvector('english', %s))) AS terms(term)
                 )
                 SELECT i.image_id, i.doc_id, i.page, i.bbox, i.description, d.source_file,
                        array_agg(DISTINCT r.citation_id ORDER BY r.citation_id) AS linked_citation_ids
@@ -85,18 +94,28 @@ class ImageRetriever:
                 JOIN rag_image_chunk_map m USING (doc_id, chunk_id)
                 JOIN rag_images i USING (doc_id, image_id)
                 JOIN rag_documents d USING (doc_id)
+                CROSS JOIN search
                 GROUP BY i.image_id, d.source_file
-                ORDER BY bool_or(length(i.description) > 0 AND
+                ORDER BY bool_or(EXISTS (
+                             SELECT 1 FROM unnest(search.refs) AS ref(value)
+                             WHERE strpos(
+                                 ' ' || regexp_replace(lower(i.description), '[^a-z0-9]+', ' ', 'g') || ' ',
+                                 ' ' || regexp_replace(ref.value, '[^a-z0-9]+', ' ', 'g') || ' '
+                             ) > 0
+                         )) DESC,
+                         max(ts_rank_cd(to_tsvector('english', i.description), search.query)) DESC,
+                         bool_or(length(i.description) > 0 AND
                                   strpos(r.passage, left(i.description, 80)) > 0) DESC,
                          min(r.citation_id), i.page, i.image_id
                 LIMIT %s
-            """, (json.dumps(requested), limit)).fetchall()
+            """, (json.dumps(requested), references, question, limit)).fetchall()
 
     def search(self, vector, top_k, text_limit):
         with self.db._connect() as conn:
             hits = conn.execute("""WITH nearest AS MATERIALIZED (
                 SELECT e.image_id, e.embedding::halfvec(2048) <=> %s::halfvec(2048) AS distance
                 FROM rag_image_embeddings e WHERE e.model_key=%s
+                  AND EXISTS (SELECT 1 FROM rag_image_chunk_map m WHERE m.image_id = e.image_id)
                 ORDER BY e.embedding::halfvec(2048) <=> %s::halfvec(2048) LIMIT %s
               ) SELECT n.*,i.doc_id,i.page,i.bbox,i.description,d.source_file
                 FROM nearest n JOIN rag_images i USING(image_id)

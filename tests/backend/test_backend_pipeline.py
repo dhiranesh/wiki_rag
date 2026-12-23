@@ -267,7 +267,8 @@ def test_openai_chat_completions_endpoint(monkeypatch) -> None:
     )
     assert chat.status_code == 200
     assert chat.json()["choices"][0]["message"]["content"] == "Synthesized answer for: What is backpropagation?"
-
+    assert chat.json()["rag"]["citation_map"]
+    assert chat.json()["rag"]["answer_mode"] == "generated"
     stream_res = client.post(
         "/v1/chat/completions",
         headers={"Authorization": "Bearer secret-123"},
@@ -279,3 +280,14 @@ def test_openai_chat_completions_endpoint(monkeypatch) -> None:
     )
     assert stream_res.status_code == 200
     assert "data: [DONE]" in stream_res.text
+    assert '"rag"' in stream_res.text
+
+
+def test_generation_rejects_citations_outside_retrieved_evidence(monkeypatch):
+    pipeline, _ = _build_test_pipeline()
+    monkeypatch.setattr(
+        pipeline, "_synthesize_answer", lambda *args, **kwargs: "Unsupported value [99]."
+    )
+    result = pipeline.run(RagQueryRequest(query="Test question", generate_answer=True))
+    assert result.answer_mode == "invalid_citations"
+    assert "[99]" not in result.answer

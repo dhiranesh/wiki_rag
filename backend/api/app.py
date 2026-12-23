@@ -227,6 +227,12 @@ def create_app(
         )
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
+        rag_metadata = {
+            "answer_images": [image.model_dump(mode="json") for image in rag_resp.answer_images],
+            "citation_map": rag_resp.citation_map,
+            "trace_id": rag_resp.trace_id,
+            "answer_mode": rag_resp.answer_mode,
+        }
 
         if request.stream:
             def _event_stream():
@@ -250,6 +256,7 @@ def create_app(
                     "created": created,
                     "model": request.model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "rag": rag_metadata,
                 }
                 yield f"data: {json.dumps(stop_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
@@ -269,6 +276,7 @@ def create_app(
                 }
             ],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "rag": rag_metadata,
         }
 
     return app
